@@ -98,7 +98,7 @@ impl<'a> Progress<'a> {
                 format!("\x01progress {}\n", state.overall(false))
             }
             _ => {
-                let line = state.overall(false);
+                let line = truncate(&state.overall(false), 78);
                 let width = line.chars().count();
                 let pad = state.shown.saturating_sub(width);
                 state.shown = width;
@@ -130,10 +130,13 @@ impl Transfers for Progress<'_> {
     }
 
     fn end(&self, completed: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.mode == Mode::Off {
+            if completed {
+                self.ui.step(&state.summary());
+            }
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let clear = match self.mode {
             Mode::Bars => state.clear(),
             Mode::Events if state.shown > 0 => "\x01progress \n".to_string(),
@@ -205,7 +208,7 @@ impl State {
         // A retry starts over.
         let dropped = std::mem::take(&mut item.got);
         item.size = size;
-        self.bytes -= dropped;
+        self.bytes = self.bytes.saturating_sub(dropped);
     }
 
     fn advance(&mut self, name: &str, bytes: u64) {
@@ -223,22 +226,31 @@ impl State {
 
     /// The line for the whole group.
     fn overall(&self, color: bool) -> String {
+        let secs = self.begun.elapsed().as_secs_f64();
+        let speed = if secs >= 0.2 && self.bytes > 0 {
+            format!("  {}/s", format_size((self.bytes as f64 / secs) as u64))
+        } else {
+            String::new()
+        };
         if self.count == 1
             && let Some(item) = self.items.first()
         {
             return match item.size {
                 Some(size) => format!(
-                    "  Downloading {} {} {}/{} MiB",
+                    "  Downloading {} {} {}{speed}",
                     self.what,
                     bar(fraction(item.got, size), BAR, color),
-                    mib(item.got),
-                    mib(size)
+                    format_pair(item.got, size),
                 ),
-                None => format!("  Downloading {} {} MiB", self.what, mib(item.got)),
+                None => format!(
+                    "  Downloading {} {}{speed}",
+                    self.what,
+                    format_size(item.got)
+                ),
             };
         }
         format!(
-            "  Downloading {} {} {}/{}  {} MiB",
+            "  Downloading {} {} {}/{}  {}{speed}",
             self.what,
             bar(
                 fraction(self.finished as u64, self.count as u64),
@@ -247,7 +259,7 @@ impl State {
             ),
             self.finished,
             self.count,
-            mib(self.bytes)
+            format_size(self.bytes)
         )
     }
 
@@ -263,12 +275,11 @@ impl State {
             let name = truncate(&item.name, NAME);
             lines.push(match item.size {
                 Some(size) => format!(
-                    "    {name:<NAME$} {} {:>5}/{} MiB",
+                    "    {name:<NAME$} {} {}",
                     bar(fraction(item.got, size), ITEM_BAR, color),
-                    mib(item.got),
-                    mib(size)
+                    format_pair_aligned(item.got, size),
                 ),
-                None => format!("    {name:<NAME$} {:>5} MiB", mib(item.got)),
+                None => format!("    {name:<NAME$} {:>9}", format_size(item.got)),
             });
         }
         if active.len() > SHOWN {
@@ -293,13 +304,15 @@ impl State {
             format!("Downloaded {} in {secs:.1}s", self.what)
         } else {
             format!(
-                "Downloaded {}: {} MiB in {secs:.1}s",
+                "Downloaded {}: {} in {secs:.1}s",
                 self.what,
-                mib(self.bytes)
+                format_size(self.bytes)
             )
         }
     }
 }
+
+const MIB: u64 = 1024 * 1024;
 
 fn fraction(part: u64, whole: u64) -> f64 {
     if whole == 0 {
@@ -309,13 +322,49 @@ fn fraction(part: u64, whole: u64) -> f64 {
     }
 }
 
-fn mib(bytes: u64) -> String {
-    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
+fn format_size(bytes: u64) -> String {
+    if bytes < MIB {
+        format!("{:.0} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    }
+}
+
+fn format_pair(got: u64, total: u64) -> String {
+    if total < MIB {
+        format!(
+            "{:.0}/{:.0} KiB",
+            got as f64 / 1024.0,
+            total as f64 / 1024.0
+        )
+    } else {
+        format!(
+            "{:.1}/{:.1} MiB",
+            got as f64 / MIB as f64,
+            total as f64 / MIB as f64
+        )
+    }
+}
+
+fn format_pair_aligned(got: u64, total: u64) -> String {
+    if total < MIB {
+        format!(
+            "{:>5.0}/{:.0} KiB",
+            got as f64 / 1024.0,
+            total as f64 / 1024.0
+        )
+    } else {
+        format!(
+            "{:>5.1}/{:.1} MiB",
+            got as f64 / MIB as f64,
+            total as f64 / MIB as f64
+        )
+    }
 }
 
 fn bar(fraction: f64, width: usize, color: bool) -> String {
     let full = (fraction * width as f64).round() as usize;
-    let rest = width - full;
+    let rest = width.saturating_sub(full);
     if color {
         format!(
             "\x1b[36m{}\x1b[0m\x1b[90m{}\x1b[0m",
@@ -331,7 +380,7 @@ fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
-        let mut t: String = s.chars().take(max - 1).collect();
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
         t.push('…');
         t
     }
@@ -419,7 +468,19 @@ mod tests {
         let mut unknown = State::new("1 package", 1);
         unknown.start("sf", None);
         unknown.advance("sf", MB / 2);
-        assert_eq!(unknown.lines(false), ["  Downloading 1 package 0.5 MiB"]);
+        assert_eq!(unknown.lines(false), ["  Downloading 1 package 512 KiB"]);
+
+        let mut small = State::new("1 package", 1);
+        small.start("R6", Some(512 * 1024));
+        small.advance("R6", 256 * 1024);
+        assert_eq!(
+            small.lines(false),
+            [format!(
+                "  Downloading 1 package {}{} 256/512 KiB",
+                "━".repeat(12),
+                "─".repeat(12)
+            )]
+        );
     }
 
     #[test]

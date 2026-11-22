@@ -117,6 +117,7 @@ parse_json <- function(text) {
             chars[[pos]] == "\\" && chars[[pos + 1L]] == "u") {
           pos <<- pos + 2L
           low <- hex4()
+          if (low < 0xDC00 || low > 0xDFFF) fail("invalid surrogate pair")
           code <- 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
         }
         parts <- c(parts, intToUtf8(code))
@@ -170,23 +171,45 @@ simplify <- function(x) {
 # is a list column of character vectors (as a flat record, it would be NA unless there is
 # exactly one).
 problems_df <- function(problems) {
-  df <- records_df(problems)
-  if (length(problems)) {
-    df$details <- lapply(problems, function(p) as.character(unlist(p$details)))
+  if (!length(problems)) {
+    df <- data.frame(
+      level = character(),
+      code = character(),
+      message = character(),
+      fix = character(),
+      stringsAsFactors = FALSE
+    )
+    df$details <- list()
+    return(df[, c("level", "code", "message", "details", "fix")])
   }
+  df <- records_df(problems, schema = list(
+    level = character(),
+    code = character(),
+    message = character(),
+    fix = character()
+  ))
+  df$details <- lapply(problems, function(p) as.character(unlist(p$details)))
   df
 }
 
-# A list of flat records (named lists of single values) as a data frame.
-records_df <- function(records) {
-  if (!length(records)) return(data.frame())
+# A list of flat records (named lists of single values) as a data frame. `schema`, when
+# given, sets the columns when `records` is empty and the type of columns that are all NA.
+records_df <- function(records, schema = NULL) {
+  if (!length(records)) {
+    if (is.null(schema)) return(data.frame())
+    return(as.data.frame(schema, stringsAsFactors = FALSE))
+  }
   keys <- unique(unlist(lapply(records, names), use.names = FALSE))
   cols <- lapply(keys, function(k) {
     vals <- lapply(records, function(r) {
       v <- r[[k]]
       if (is.null(v) || length(v) != 1L || !is.atomic(v)) NA else v
     })
-    unlist(vals, use.names = FALSE)
+    vec <- unlist(vals, use.names = FALSE)
+    if (all(is.na(vec)) && !is.null(schema) && !is.null(schema[[k]])) {
+      return(schema[[k]][rep(NA_integer_, length(vals))])
+    }
+    vec
   })
   names(cols) <- keys
   as.data.frame(cols, stringsAsFactors = FALSE, optional = TRUE)

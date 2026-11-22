@@ -94,7 +94,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Undo the last add, remove, update or `r pin`.
+    /// Undo the last add, remove, update, `r pin` or `import renv`.
     Undo,
     /// Run an R script with the project's R and library (after syncing them).
     Run {
@@ -244,6 +244,9 @@ enum RCommand {
 fn events_file() -> Option<PathBuf> {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
         if arg == "--events" {
             return args.next().map(PathBuf::from);
         }
@@ -291,6 +294,7 @@ fn main() -> ExitCode {
         ui.event("pid", &std::process::id().to_string());
     }
     let project = cli.project.as_deref();
+    let mut exit_code: Option<u8> = None;
     let result = match cli.command {
         Command::Init { path, r, name } => commands::init(&ui, path, r, name),
         Command::Add {
@@ -311,15 +315,11 @@ fn main() -> ExitCode {
             r_home,
             interactive,
             choice,
-        } => match activate::activate(&ui, &r_home, interactive, choice) {
-            Ok(code) => return code,
-            Err(e) => Err(e),
-        },
+        } => activate::activate(&ui, &r_home, interactive, choice).map(|c| exit_code = Some(c)),
         Command::Run { prepare: true, .. } => rcmd::prepare_run(&ui, project),
-        Command::Run { r, args, .. } => match rcmd::run(&ui, project, r, &args) {
-            Ok(code) => return code,
-            Err(e) => Err(e),
-        },
+        Command::Run { r, args, .. } => {
+            rcmd::run(&ui, project, r, &args).map(|c| exit_code = Some(c))
+        }
         Command::Import {
             from: ImportCommand::Renv { file, unsupported },
         } => import::import_renv(&ui, project, file, unsupported),
@@ -343,26 +343,27 @@ fn main() -> ExitCode {
         } => selfcmd::update(&ui, prerelease),
     };
     let code = match result {
-        Ok(()) => 0,
-        // A program asked rok to do something that needs an answer: hand the question back.
-        Err(e) if e.downcast_ref::<ui::NeedsAnswer>().is_some() => {
-            let needs = e.downcast_ref::<ui::NeedsAnswer>().expect("checked");
-            println!("{}", needs.to_json());
-            2
-        }
-        // `status --check` found problems: they were shown already.
-        Err(e) if e.is::<StatusCheckFailed>() => 1,
+        Ok(()) => exit_code.unwrap_or(0),
         Err(e) => {
-            let mut msg = e.to_string();
-            for cause in e.chain().skip(1) {
-                // Messages such as "<path>: <cause>" already show their cause.
-                let cause = cause.to_string();
-                if !msg.contains(&cause) {
-                    msg.push_str(&format!("\n{cause}"));
+            if let Some(needs) = e.downcast_ref::<ui::NeedsAnswer>() {
+                // A program asked rok to do something that needs an answer: hand the question back.
+                println!("{}", needs.to_json());
+                2
+            } else if e.is::<StatusCheckFailed>() {
+                // `status --check` found problems: they were shown already.
+                1
+            } else {
+                let mut msg = e.to_string();
+                for cause in e.chain().skip(1) {
+                    // Messages such as "<path>: <cause>" already show their cause.
+                    let cause = cause.to_string();
+                    if !msg.contains(&cause) {
+                        msg.push_str(&format!("\n{cause}"));
+                    }
                 }
+                ui.error(&msg);
+                1
             }
-            ui.error(&msg);
-            1
         }
     };
     if events {

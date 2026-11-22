@@ -59,10 +59,11 @@ pub fn elf_deps(path: &Path) -> Option<ElfDeps> {
         u16_at(&header, 0x36) as usize,
         u16_at(&header, 0x38) as usize,
     );
-    if phentsize < 56 || phnum > 4096 {
+    if !(56..=1024).contains(&phentsize) || phnum > 4096 {
         return None;
     }
-    let table = read_at(&mut f, phoff, phentsize * phnum)?;
+    let table_len = phentsize.checked_mul(phnum)?;
+    let table = read_at(&mut f, phoff, table_len)?;
     let mut loads = Vec::new();
     let mut dynamic = None;
     for i in 0..phnum {
@@ -94,8 +95,12 @@ pub fn elf_deps(path: &Path) -> Option<ElfDeps> {
     let strtab = strtab?;
     let file_offset = loads
         .iter()
-        .find(|(vaddr, _, filesz)| (*vaddr..vaddr + filesz).contains(&strtab))
-        .map(|(vaddr, offset, _)| strtab - vaddr + offset)?;
+        .find(|(vaddr, _, filesz)| {
+            vaddr
+                .checked_add(*filesz)
+                .is_some_and(|end| (*vaddr..end).contains(&strtab))
+        })
+        .and_then(|(vaddr, offset, _)| (strtab - vaddr).checked_add(*offset))?;
     let strings = read_at(
         &mut f,
         file_offset,
@@ -492,5 +497,41 @@ mod tests {
             "sudo apt-get update && sudo apt-get install -y libgdal-dev"
         );
         assert_eq!(AptAdvice::default().command(), None);
+    }
+
+    #[test]
+    fn ignores_malformed_elf_without_overflow_or_panicking() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("bad.so");
+        let mut h = vec![0u8; 64];
+        h[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        h[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // phoff
+        h[0x36..0x38].copy_from_slice(&0xffffu16.to_le_bytes()); // huge phentsize
+        h[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());
+        std::fs::write(&p, &h).unwrap();
+        assert_eq!(elf_deps(&p), None);
+
+        // Overflow in vaddr + filesz should return None cleanly.
+        let mut elf = vec![0u8; 64 + 56 * 2 + 32];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        elf[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        // PH 0: PT_LOAD with vaddr = u64::MAX - 10, filesz = 100
+        let ph0 = &mut elf[64..64 + 56];
+        ph0[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        ph0[16..24].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+        ph0[32..40].copy_from_slice(&100u64.to_le_bytes());
+        // PH 1: PT_DYNAMIC pointing to trailing 32 bytes
+        let dyn_off = 64 + 56 * 2;
+        let ph1 = &mut elf[64 + 56..dyn_off];
+        ph1[0..4].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
+        ph1[8..16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        ph1[32..40].copy_from_slice(&32u64.to_le_bytes());
+        // DT_STRTAB = u64::MAX, DT_NULL = 0
+        elf[dyn_off..dyn_off + 8].copy_from_slice(&DT_STRTAB.to_le_bytes());
+        elf[dyn_off + 8..dyn_off + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&p, &elf).unwrap();
+        assert_eq!(elf_deps(&p), None);
     }
 }

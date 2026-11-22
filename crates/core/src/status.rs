@@ -213,16 +213,22 @@ pub fn check(inputs: &Inputs) -> Vec<Problem> {
                 Some(i) => {
                     if let Some(v) = i.version().filter(|v| *v != &p.version) {
                         details.push(format!("{} is {v}, but rok.lock has {}", p.name, p.version));
-                    } else if let (Source::GitHub { commit, .. }, Installed::Linked { key, .. }) =
-                        (&p.source, i)
-                        && !key.ends_with(&install::github_key_suffix(commit))
-                    {
-                        details.push(format!(
-                            "{} {} is not built from the commit rok.lock records ({})",
-                            p.name,
-                            p.version,
-                            &commit[..7]
-                        ));
+                    } else if let Installed::Linked { key, .. } = i {
+                        if let Source::GitHub { commit, .. } = &p.source
+                            && !key.ends_with(&install::github_key_suffix(commit))
+                        {
+                            details.push(format!(
+                                "{} {} is not built from the commit rok.lock records ({})",
+                                p.name,
+                                p.version,
+                                crate::short_sha(commit)
+                            ));
+                        } else if !install::source_env_matches(key, &p.env) {
+                            details.push(format!(
+                                "{} {} was not built with the environment variables rok.lock records",
+                                p.name, p.version
+                            ));
+                        }
                     }
                 }
             }
@@ -535,6 +541,29 @@ fn manifest_differences(manifest: &Manifest, lock: &Lockfile) -> Vec<String> {
     removed.sort_by(|a, b| name_order(a, b));
     out.extend(added.iter().map(|d| format!("{d} was added")));
     out.extend(removed.iter().map(|d| format!("{d} was removed")));
+    let mut u_added: Vec<&String> = now
+        .unmanaged
+        .iter()
+        .filter(|u| !lock.manifest.unmanaged.contains(u))
+        .collect();
+    let mut u_removed: Vec<&String> = lock
+        .manifest
+        .unmanaged
+        .iter()
+        .filter(|u| !now.unmanaged.contains(u))
+        .collect();
+    u_added.sort_by(|a, b| name_order(a, b));
+    u_removed.sort_by(|a, b| name_order(a, b));
+    out.extend(
+        u_added
+            .iter()
+            .map(|u| format!("{u} was added to [unmanaged]")),
+    );
+    out.extend(
+        u_removed
+            .iter()
+            .map(|u| format!("{u} was removed from [unmanaged]")),
+    );
     for (name, c) in &now.constraints {
         if lock.manifest.constraints.get(name) != Some(c) {
             out.push(format!("{name}: the version constraint changed to {c}"));

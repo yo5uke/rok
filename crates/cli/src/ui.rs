@@ -72,6 +72,7 @@ impl NeedsAnswer {
     }
 }
 
+const BOLD: &str = "1";
 const GREEN: &str = "32";
 const RED: &str = "31";
 const YELLOW: &str = "33";
@@ -91,13 +92,19 @@ impl Ui {
     ) -> std::io::Result<Ui> {
         let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
         let events = events.map(File::create).transpose()?.map(Mutex::new);
+        let progress = if events.is_some() {
+            Mode::Events
+        } else {
+            Mode::detect()
+        };
+        let color = if events.is_some() {
+            !no_color && std::env::var_os("ROK_COLOR").is_some_and(|v| v == "1")
+        } else {
+            progress == Mode::Bars && !no_color
+        };
         Ok(Ui {
-            color: events.is_none() && std::io::stderr().is_terminal() && !no_color,
-            progress: if events.is_some() {
-                Mode::Events
-            } else {
-                Mode::detect()
-            },
+            color,
+            progress,
             yes,
             json,
             confirmed,
@@ -108,6 +115,11 @@ impl Ui {
 
     pub fn color(&self) -> bool {
         self.color
+    }
+
+    /// Whether messages are going to the R package (`--events`).
+    pub fn is_r(&self) -> bool {
+        self.events.is_some()
     }
 
     /// Shows the progress of downloads on stderr.
@@ -153,12 +165,32 @@ impl Ui {
         self.line(msg);
     }
 
+    /// A section heading.
+    pub fn heading(&self, msg: &str) {
+        self.line(&self.paint(BOLD, msg));
+    }
+
+    /// A suggested next step.
+    pub fn hint(&self, msg: &str) {
+        self.line(&format!("  {} {msg}", self.paint(CYAN, "→")));
+    }
+
+    fn prefixed(&self, code: &str, symbol: &str, msg: &str) {
+        let mut lines = msg.lines();
+        if let Some(first) = lines.next() {
+            self.line(&format!("{} {first}", self.paint(code, symbol)));
+        }
+        for l in lines {
+            self.line(&format!("  {l}"));
+        }
+    }
+
     pub fn success(&self, msg: &str) {
-        self.line(&format!("{} {msg}", self.paint(GREEN, "✔")));
+        self.prefixed(GREEN, "✔", msg);
     }
 
     pub fn info(&self, msg: &str) {
-        self.line(&self.info_line(msg));
+        self.prefixed(CYAN, "ℹ", msg);
     }
 
     /// The line `info` prints, for R to show later.
@@ -167,17 +199,11 @@ impl Ui {
     }
 
     pub fn warn(&self, msg: &str) {
-        self.line(&format!("{} {msg}", self.paint(YELLOW, "!")));
+        self.prefixed(YELLOW, "!", msg);
     }
 
     pub fn error(&self, msg: &str) {
-        let mut lines = msg.lines();
-        if let Some(first) = lines.next() {
-            self.line(&format!("{} {first}", self.paint(RED, "✖")));
-        }
-        for l in lines {
-            self.line(&format!("  {l}"));
-        }
+        self.prefixed(RED, "✖", msg);
     }
 
     pub fn bullet(&self, msg: &str) {
@@ -243,7 +269,7 @@ impl Ui {
     /// (`--events`), even from a terminal: R shows only what goes to the events file, so a
     /// question asked here would wait for an answer without being seen.
     fn can_ask(&self) -> bool {
-        self.events.is_none() && std::io::stdin().is_terminal()
+        self.events.is_none() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
     }
 
     /// Asks a yes/no question, identified by `id`. With `--yes` (or `--confirmed <id>`) the
@@ -304,23 +330,26 @@ impl Ui {
     /// Asks on the terminal. An empty answer is the default; the end of the input cancels.
     fn prompt(&self, question: &str, default: bool) -> anyhow::Result<bool> {
         let hint = if default { "[Y/n]" } else { "[y/N]" };
-        let _ = write!(
-            std::io::stderr(),
-            "{} {question} {hint} ",
-            self.paint(CYAN, "?")
-        );
-        let _ = std::io::stderr().flush();
-        let mut answer = String::new();
-        if std::io::stdin().lock().read_line(&mut answer)? == 0 {
-            // The input ended (Ctrl-D): that is no answer, not the default.
-            let _ = writeln!(std::io::stderr());
-            anyhow::bail!("Cancelled. Nothing was changed.");
+        loop {
+            let _ = write!(
+                std::io::stderr(),
+                "{} {question} {hint} ",
+                self.paint(CYAN, "?")
+            );
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            if std::io::stdin().lock().read_line(&mut answer)? == 0 {
+                // The input ended (Ctrl-D): that is no answer, not the default.
+                let _ = writeln!(std::io::stderr());
+                anyhow::bail!("Cancelled. Nothing was changed.");
+            }
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "" => return Ok(default),
+                "y" | "yes" => return Ok(true),
+                "n" | "no" => return Ok(false),
+                _ => self.info("Please answer y or n."),
+            }
         }
-        Ok(match answer.trim().to_ascii_lowercase().as_str() {
-            "" => default,
-            "y" | "yes" => true,
-            _ => false,
-        })
     }
 
     /// Asks to pick one of `options` ((value, label), numbered from 1; the first is the
@@ -333,6 +362,9 @@ impl Ui {
         options: &[(String, String)],
         flag: &str,
     ) -> anyhow::Result<usize> {
+        if options.is_empty() {
+            anyhow::bail!("No options available for: {question}");
+        }
         if self.yes {
             return Ok(0);
         }
@@ -370,7 +402,10 @@ impl Ui {
                 "" => return Ok(0),
                 a => match a.parse::<usize>() {
                     Ok(n) if (1..=options.len()).contains(&n) => return Ok(n - 1),
-                    _ => continue,
+                    _ => self.info(&format!(
+                        "Please enter a number between 1 and {}.",
+                        options.len()
+                    )),
                 },
             }
         }
@@ -381,6 +416,20 @@ impl Ui {
         if self.json {
             println!("{value}");
         }
+    }
+}
+
+/// Displays `path` relative to the user's home directory (`~/...`) when inside it.
+pub fn home_relative(path: &Path) -> String {
+    match std::env::home_dir() {
+        Some(home) if path.starts_with(&home) => {
+            format!(
+                "~{}{}",
+                std::path::MAIN_SEPARATOR,
+                path.strip_prefix(&home).unwrap_or(path).display()
+            )
+        }
+        _ => path.display().to_string(),
     }
 }
 

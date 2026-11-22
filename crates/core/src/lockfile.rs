@@ -126,7 +126,7 @@ impl Source {
                 repo,
                 commit,
                 ..
-            } => format!("github {owner}/{repo}@{}", &commit[..commit.len().min(7)]),
+            } => format!("github {owner}/{repo}@{}", crate::short_sha(commit)),
             Source::Unmanaged => "unmanaged".to_string(),
         }
     }
@@ -238,6 +238,13 @@ impl RawSource {
                 || self.github.is_some()
                 || self.url.is_some()
                 || self.snapshot.is_some()
+                || self.remote_url.is_some()
+                || self.remote_sha.is_some()
+                || self.remote_subdir.is_some()
+                || self.rebuilt_from_git
+                || self.branch.is_some()
+                || self.tag.is_some()
+                || self.rev.is_some()
                 || self.commit.is_some();
             if others {
                 return Err(invalid("an unmanaged package has no other source fields"));
@@ -254,6 +261,16 @@ impl RawSource {
                     return Err(invalid(
                         "`branch`, `tag`, `rev` and `commit` belong to GitHub sources",
                     ));
+                }
+                if let Some(sub) = &self.remote_subdir {
+                    let valid = !sub.is_empty()
+                        && !sub.contains('\\')
+                        && std::path::Path::new(sub)
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)));
+                    if !valid {
+                        return Err(invalid(&format!("invalid `remote-subdir` `{sub}`")));
+                    }
                 }
                 let remote = match (self.remote_url, self.remote_sha) {
                     (Some(url), Some(sha)) => Some(Remote {
@@ -359,6 +376,17 @@ impl Lockfile {
         }
         let mut packages = Vec::with_capacity(raw.packages.len());
         for p in raw.packages {
+            if !crate::dcf::is_package_name(&p.name) {
+                return Err(invalid(format!("invalid package name `{}`", p.name)));
+            }
+            for dep in &p.dependencies {
+                if !crate::dcf::is_package_name(dep) {
+                    return Err(invalid(format!(
+                        "package `{}`: invalid dependency `{dep}`",
+                        p.name
+                    )));
+                }
+            }
             let version = p.version.parse().map_err(|_| {
                 invalid(format!(
                     "package `{}`: invalid version `{}`",
@@ -713,6 +741,24 @@ sysreqs = { "ubuntu-24.04" = ["cargo", "rustc"] }
             err(&EXAMPLE.replace("name = \"data.table\"", "name = \"fixest\""))
                 .to_string()
                 .contains("more than once")
+        );
+        assert!(
+            err(&EXAMPLE.replace("name = \"data.table\"", "name = \"../evil\""))
+                .to_string()
+                .contains("invalid package name")
+        );
+        assert!(
+            err(&EXAMPLE.replace(
+                "dependencies = [\"data.table\", \"dreamerr\", \"Rcpp\"]",
+                "dependencies = [\"../evil\"]"
+            ))
+            .to_string()
+            .contains("invalid dependency")
+        );
+        assert!(
+            err(&SOURCES.replace("remote-subdir = \"pkg\"", "remote-subdir = \"../pkg\""))
+                .to_string()
+                .contains("invalid `remote-subdir`")
         );
     }
 }

@@ -83,14 +83,21 @@ impl<'a> GitHub<'a> {
     ) -> Result<Vec<u8>, GitHubError> {
         let url = format!("{API}/repos/{owner}/{repo}{path}");
         let auth = self.token.as_ref().map(|t| format!("Bearer {t}"));
-        let mut headers = vec![("Accept", accept), ("X-GitHub-Api-Version", "2022-11-28")];
-        if let Some(a) = &auth {
-            headers.push(("Authorization", a.as_str()));
-        }
+        let base_headers = [("Accept", accept), ("X-GitHub-Api-Version", "2022-11-28")];
+        let mut use_auth = auth.is_some();
         let mut waited = false;
         loop {
+            let mut headers = base_headers.to_vec();
+            if use_auth && let Some(a) = &auth {
+                headers.push(("Authorization", a.as_str()));
+            }
             let (head, body) = self.http.get_any(&url, &headers)?;
             let status = head.status;
+            // A token GitHub does not accept fails even for a public repository: try without.
+            if status == 401 && use_auth {
+                use_auth = false;
+                continue;
+            }
             if (200..300).contains(&status) {
                 return Ok(body);
             }
@@ -324,7 +331,7 @@ impl<'a> GitHub<'a> {
                 url: url.clone(),
                 message: format!(
                     "no DESCRIPTION at the top of the repository at commit {} (the commit may not exist; R packages in a subdirectory are not supported yet)",
-                    &commit[..commit.len().min(7)]
+                    crate::short_sha(commit)
                 ),
             },
             other => other.into(),
@@ -385,6 +392,9 @@ impl Refs {
     /// Reads the "smart" reference advertisement: lines in Git's pkt-line format, each a SHA
     /// and a name (the first also lists the server's capabilities after a NUL).
     fn parse(body: &[u8]) -> Option<Refs> {
+        if body.len() < 4 {
+            return None;
+        }
         let mut out = Refs::default();
         let mut rest = body;
         while rest.len() >= 4 {
@@ -412,6 +422,9 @@ impl Refs {
             } else {
                 out.refs.insert(name.to_string(), sha);
             }
+        }
+        if !rest.is_empty() {
+            return None;
         }
         Some(out)
     }

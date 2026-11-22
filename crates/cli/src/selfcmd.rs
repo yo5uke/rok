@@ -10,6 +10,7 @@ use serde_json::json;
 
 use rok_core::github::GitHub;
 use rok_core::ops::{self, Env};
+use rok_core::transfer::Transfers;
 use rok_core::version::Version;
 use rok_core::{archive, fsutil, install, rdetect, release};
 
@@ -53,8 +54,11 @@ pub fn update(ui: &Ui, prerelease: bool) -> anyhow::Result<()> {
     // Download and check everything before replacing anything.
     let file = release::binary_file(release::target(env.platform.os, env.platform.arch));
     let url = release::file_url(to, &file);
-    ui.step(&format!("Downloading rok {to}"));
-    let bytes = env.http.get_bytes(&url, None)?;
+    let transfers = ui.transfers();
+    let group = rok_core::transfer::Group::begin(&transfers, &format!("rok {to}"), 1);
+    let bytes = env.http.get_tracked(&url, &file, &transfers)?;
+    transfers.finish(&file);
+    group.complete();
     let sum = String::from_utf8(env.http.get_bytes(&format!("{url}.sha256"), None)?)?;
     let expected = sum
         .split_whitespace()
@@ -62,7 +66,9 @@ pub fn update(ui: &Ui, prerelease: bool) -> anyhow::Result<()> {
         .unwrap_or("")
         .to_ascii_lowercase();
     if install::sha256_hex(&bytes) != expected {
-        bail!("The download of {url} is damaged (its SHA-256 does not match).");
+        bail!(
+            "The download of {url} is damaged (its SHA-256 does not match).\nTry running `rok self update` again."
+        );
     }
     let dir = exe.parent().context("the rok binary has no directory")?;
     let work = dir.join(format!(".rok-update-{}", std::process::id()));
@@ -105,6 +111,17 @@ fn replace(work: &Path, archive_bytes: &[u8], exe: &Path, version: &Version) -> 
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
     }
     let out = Command::new(&new).arg("--version").output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let detail = err.trim();
+        if detail.is_empty() {
+            bail!(
+                "The downloaded binary failed to run (--version exited with {}).",
+                out.status
+            );
+        }
+        bail!("The downloaded binary failed to run: {detail}");
+    }
     let reported = String::from_utf8_lossy(&out.stdout);
     if reported.trim() != format!("rok {version}") {
         bail!(
@@ -150,12 +167,21 @@ fn update_r_packages(ui: &Ui, env: &Env, version: &Version) -> anyhow::Result<Ve
         return Ok(Vec::new());
     }
     let file = release::package_file(version);
-    ui.step(&format!("Downloading the rok R package {version}"));
-    let bytes = env
-        .http
-        .get_bytes(&release::file_url(version, &file), None)?;
-    let tarball = env.dirs.cache.join(&file);
-    fsutil::write_atomic(&tarball, &bytes)?;
+    let url = release::file_url(version, &file);
+    let transfers = ui.transfers();
+    let group =
+        rok_core::transfer::Group::begin(&transfers, &format!("rok R package {version}"), 1);
+    let bytes = env.http.get_tracked(&url, &file, &transfers)?;
+    transfers.finish(&file);
+    group.complete();
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let tarball = RemoveOnDrop(env.dirs.cache.join(&file));
+    fsutil::write_atomic(&tarball.0, &bytes)?;
     let installs = env.r_installations();
     let mut updated = Vec::new();
     for (minor, lib) in libraries {
@@ -169,7 +195,7 @@ fn update_r_packages(ui: &Ui, env: &Env, version: &Version) -> anyhow::Result<Ve
             .env_remove("R_HOME")
             .args(["CMD", "INSTALL", "--no-test-load", "-l"])
             .arg(&lib)
-            .arg(&tarball)
+            .arg(&tarball.0)
             .output()?;
         if status.status.success() {
             updated.push(minor);
@@ -180,7 +206,6 @@ fn update_r_packages(ui: &Ui, env: &Env, version: &Version) -> anyhow::Result<Ve
             ));
         }
     }
-    let _ = std::fs::remove_file(&tarball);
     Ok(updated)
 }
 

@@ -481,19 +481,26 @@ pub fn resolve_lock_with(
     // Declared constraints that exclude the snapshot's version need older releases: they are
     // taken from the past snapshots in which they were current (requirements, chapter 7).
     let index = env.p3m.index(date)?;
-    // Unmanaged packages: the installed version is a fixed candidate, and its dependencies
-    // that rok provides are resolved too (requirements chapter 7). Dependencies rok cannot
-    // provide (such as other Bioconductor packages) are left to the user.
+    // Unmanaged packages: the installed version (or what rok.lock recorded before, if not
+    // installed yet) is a fixed candidate, and its dependencies that rok provides are resolved
+    // too (requirements chapter 7). Dependencies rok cannot provide (such as other Bioconductor
+    // packages) are left to the user.
+    let provided = |dep: &str| {
+        index.get(dep).is_some()
+            || manifest.dependency(dep).is_some()
+            || manifest.unmanaged.iter().any(|u| u == dep)
+    };
     for name in &manifest.unmanaged {
-        let Some(entry) = installed_entry(&library, name) else {
+        let mut candidate = if let Some(entry) = installed_entry(&library, name) {
+            Candidate::from_entry(&entry, Origin::Unmanaged)
+        } else if let Some(p) = old
+            .and_then(|l| l.package(name))
+            .filter(|p| p.source == Source::Unmanaged)
+        {
+            candidate_from_lock(p, Origin::Unmanaged, None)
+        } else {
             continue;
         };
-        let provided = |dep: &str| {
-            index.get(dep).is_some()
-                || manifest.dependency(dep).is_some()
-                || manifest.unmanaged.iter().any(|u| u == dep)
-        };
-        let mut candidate = Candidate::from_entry(&entry, Origin::Unmanaged);
         candidate.r_constraint = Constraint::any();
         candidate.dependencies.retain(|d| provided(&d.name));
         candidate.linking_to.clear();
@@ -1103,7 +1110,7 @@ pub fn rebuilt_packages(lock: &Lockfile) -> Vec<String> {
                 p.name,
                 p.version,
                 r.url,
-                &r.sha[..r.sha.len().min(7)]
+                crate::short_sha(&r.sha)
             )),
             _ => None,
         })

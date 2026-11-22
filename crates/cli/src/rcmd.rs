@@ -1,7 +1,6 @@
 //! `rok r …` (R versions) and `rok run` (requirements chapters 5 and 6).
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use anyhow::{Context as _, bail};
@@ -15,7 +14,7 @@ use rok_rinstall::{self as rinstall, Request};
 use serde_json::json;
 
 use crate::commands::{find_project, project_r, report_json, summary, sync_library};
-use crate::ui::{Ui, changes_json};
+use crate::ui::{Ui, changes_json, home_relative};
 
 /// How `rok r pin` handles packages without binaries for the new R.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -28,19 +27,6 @@ pub enum Strategy {
     Date,
     /// Move the snapshot to the latest date.
     Today,
-}
-
-fn home_relative(path: &Path) -> String {
-    match std::env::home_dir() {
-        Some(home) if path.starts_with(&home) => {
-            format!(
-                "~{}{}",
-                std::path::MAIN_SEPARATOR,
-                path.strip_prefix(&home).unwrap_or(path).display()
-            )
-        }
-        _ => path.display().to_string(),
-    }
 }
 
 fn kind_label(kind: RKind) -> &'static str {
@@ -90,12 +76,37 @@ pub(crate) fn confirm_install_r(
     version: &Version,
     why: &str,
 ) -> anyhow::Result<bool> {
+    ask_install_r(ui, env, version, why, false)
+}
+
+/// Optional variant of [`confirm_install_r`] for commands (such as `r pin`) that proceed if no.
+fn offer_install_r(ui: &Ui, env: &Env, version: &Version, why: &str) -> anyhow::Result<bool> {
+    ask_install_r(ui, env, version, why, true)
+}
+
+fn ask_install_r(
+    ui: &Ui,
+    env: &Env,
+    version: &Version,
+    why: &str,
+    optional: bool,
+) -> anyhow::Result<bool> {
     let dir = home_relative(&rinstall::install_dir(&env.dirs, version));
-    ui.confirm(
-        "install-r",
-        &format!("Install R {version} ({why}) in {dir}?"),
-        true,
-    )
+    let question = format!("Install R {version} ({why}) in {dir}?");
+    if optional {
+        ui.offer("install-r", &question, true)
+    } else {
+        ui.confirm("install-r", &question, true)
+    }
+}
+
+/// Finds a project for commands that also work outside a project: an explicit non-`.`
+/// `--project` directory must belong to a project.
+fn optional_project(dir: Option<&Path>) -> anyhow::Result<Option<rok_core::project::Project>> {
+    match dir {
+        Some(d) if d != Path::new(".") => Ok(Some(find_project(Some(d))?)),
+        _ => Ok(find_project(dir).ok()),
+    }
 }
 
 /// Installs R `version`, then checks that the system has the libraries it needs.
@@ -130,7 +141,7 @@ pub(crate) fn install_r(
         ));
         let advice = ops::r_library_advice(&missing);
         if let Some(cmd) = advice.command() {
-            ui.line_plain(&format!("  Run: {cmd}"));
+            ui.hint(&format!("Run: `{cmd}`"));
         }
         if !advice.unknown.is_empty() {
             ui.bullet(&format!(
@@ -147,7 +158,7 @@ pub(crate) fn install_r(
 pub fn list(ui: &Ui, project_dir: Option<&Path>, all: bool) -> anyhow::Result<()> {
     let env = Env::from_env()?;
     let installs = env.r_installations();
-    let project_r = find_project(project_dir).ok().and_then(|p| {
+    let project_r = optional_project(project_dir)?.and_then(|p| {
         let (_, m) = p.read_manifest().ok()?;
         let lock = p.read_lock().ok().flatten();
         let (minor, pinned) = ops::manifest_r(&m);
@@ -157,7 +168,7 @@ pub fn list(ui: &Ui, project_dir: Option<&Path>, all: bool) -> anyhow::Result<()
     if installs.is_empty() {
         ui.info("No R installation was found.");
     } else {
-        ui.line_plain("Installed:");
+        ui.heading("Installed:");
         for i in &installs {
             let used = if project_r.as_ref() == Some(&i.r_home) {
                 " ← this project"
@@ -182,7 +193,7 @@ pub fn list(ui: &Ui, project_dir: Option<&Path>, all: bool) -> anyhow::Result<()
         let mut seen = std::collections::HashSet::new();
         buildable.filter(|v| seen.insert(v.minor())).collect()
     };
-    ui.line_plain(if all {
+    ui.heading(if all {
         "Available to install:"
     } else {
         "Available to install (the newest patch of each minor version; --all lists every version):"
@@ -236,13 +247,13 @@ pub fn install(
             };
             (picked, reason)
         }
-        None => match find_project(project_dir) {
-            Ok(project) => {
+        None => match optional_project(project_dir)? {
+            Some(project) => {
                 let (_, manifest) = project.read_manifest()?;
                 let lock = project.read_lock()?;
                 needed_version(ui, &env, &manifest, lock.as_ref())?
             }
-            Err(_) => {
+            None => {
                 let v = Request::Latest
                     .pick(&releases(ui, &env)?)
                     .ok_or_else(|| anyhow::anyhow!("No R release is available."))?;
@@ -316,7 +327,9 @@ pub fn uninstall(ui: &Ui, version: &str) -> anyhow::Result<()> {
                 "R {version} at {} was not installed by rok, so rok does not remove it.",
                 i.r_home.display()
             ),
-            None => bail!("R {version} is not installed."),
+            None => {
+                bail!("R {version} is not installed.\nRun `rok r list` to see installed versions.")
+            }
         }
     }
     if !ui.confirm(
@@ -376,6 +389,7 @@ pub fn pin(
             .is_none_or(|l| l.r.minor() != current_minor || l.r == target)
     {
         ui.info(&format!("The project already uses R {declared}."));
+        ui.result(json!({ "command": "r pin", "r": target.to_string(), "changes": [] }));
         return Ok(());
     }
     let moving_back = target.minor() < current_minor;
@@ -482,7 +496,7 @@ pub fn pin(
     // Install the new R if needed, then sync its library before saving anything.
     let r = match ops::select_r(&installs, &target.minor(), Some(&target)) {
         Some(r) => Some(r.clone()),
-        None if confirm_install_r(ui, &env, &target, "the project moves to it")? => {
+        None if offer_install_r(ui, &env, &target, "the project moves to it")? => {
             Some(install_r(ui, &env, &target, "the project moves to it")?)
         }
         None => None,
@@ -511,12 +525,16 @@ pub fn pin(
         summary(ui, report, &lock, start);
     } else {
         ui.success(&format!("The project now uses R {declared}."));
-        ui.info(&format!(
-            "Install R {target} with `rok r install`, then run `rok sync`."
-        ));
+        ui.hint(&if ui.is_r() {
+            format!(
+                "Install R {target} with `rok::install_r(\"{target}\")`, then run `rok::sync()`."
+            )
+        } else {
+            format!("Install R {target} with `rok r install`, then run `rok sync`.")
+        });
     }
     ui.info(&format!(
-        "R sessions that are already running still use their R; start a new session with R {target} (in an IDE, switch its R)."
+        "R sessions that are already running still use the previous R version; start a new session with R {target} (or switch the R interpreter in your IDE)."
     ));
     let mut result = match &report {
         Some(rep) => report_json("r pin", &changes, rep),
@@ -579,7 +597,7 @@ fn choose_strategy(
         ui.bullet(&format!("{n} {v}"));
     }
     let dates = env.p3m.snapshot_dates(None)?.dates;
-    let latest = dates.last().cloned().unwrap_or_default();
+    let latest = dates.last().cloned();
     let wanted = |s: Strategy| strategy.is_none() || strategy == Some(s);
 
     let mut options: Vec<(String, Choice)> = Vec::new();
@@ -659,7 +677,10 @@ fn choose_strategy(
             Err(e) => return Err(e.into()),
         }
     }
-    if wanted(Strategy::Today) && latest != manifest.project.snapshot {
+    if wanted(Strategy::Today)
+        && let Some(latest) = &latest
+        && *latest != manifest.project.snapshot
+    {
         options.push((
             format!("Move the snapshot to the latest date ({latest})"),
             Choice::Today(latest.clone()),
@@ -696,8 +717,8 @@ fn choose_strategy(
 /// with `--json` first, so that questions (installing R, building from source) are asked in R;
 /// the script then runs without any. Outside a project there is nothing to prepare.
 pub fn prepare_run(ui: &Ui, project_dir: Option<&Path>) -> anyhow::Result<()> {
-    let prepared = match find_project(project_dir) {
-        Ok(project) => {
+    let prepared = match optional_project(project_dir)? {
+        Some(project) => {
             let env = Env::from_env()?;
             let (_, manifest) = project.read_manifest()?;
             let old_lock = project.read_lock()?;
@@ -705,7 +726,7 @@ pub fn prepare_run(ui: &Ui, project_dir: Option<&Path>) -> anyhow::Result<()> {
             crate::commands::ensure_synced(ui, &env, &project, &manifest, old_lock, &r)?;
             true
         }
-        Err(_) => false,
+        None => false,
     };
     ui.result(json!({ "command": "run", "prepared": prepared }));
     Ok(())
@@ -716,7 +737,8 @@ pub fn run(
     project_dir: Option<&Path>,
     r: Option<String>,
     args: &[String],
-) -> anyhow::Result<ExitCode> {
+) -> anyhow::Result<u8> {
+    let project = optional_project(project_dir)?;
     let env = Env::from_env()?;
     let installs = env.r_installations();
     let wanted = r.as_deref().map(str::parse::<Request>).transpose()?;
@@ -736,8 +758,8 @@ pub fn run(
             })
     };
     let mut cmd;
-    match find_project(project_dir) {
-        Ok(project) => {
+    match project {
+        Some(project) => {
             let (_, manifest) = project.read_manifest()?;
             let old_lock = project.read_lock()?;
             let project_r = project_r(ui, &env, &manifest, old_lock.as_ref())?;
@@ -767,7 +789,7 @@ pub fn run(
                 .env("R_LIBS_USER", &none)
                 .env("R_LIBS_SITE", &none);
         }
-        Err(_) => {
+        None => {
             let r = match &wanted {
                 Some(req) => pick(req)?,
                 None => pick(&Request::Latest)?,
@@ -778,8 +800,8 @@ pub fn run(
     // R_HOME of another R (rok started from R) would point this R elsewhere.
     let status = cmd.env_remove("R_HOME").args(args).status()?;
     Ok(match status.code() {
-        Some(0) => ExitCode::SUCCESS,
-        Some(c) => ExitCode::from(u8::try_from(c).unwrap_or(1)),
-        None => ExitCode::FAILURE,
+        Some(0) => 0,
+        Some(c) => u8::try_from(c).unwrap_or(1),
+        None => 1,
     })
 }

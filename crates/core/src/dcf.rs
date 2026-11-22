@@ -38,6 +38,7 @@ pub enum ParseDcfError {
 
 /// Parses DCF text into records.
 pub fn parse(text: &str) -> Result<Vec<Record>, ParseDcfError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut records = Vec::new();
     let mut current = Record::default();
     for (i, raw) in text.lines().enumerate() {
@@ -202,5 +203,12 @@ mod tests {
         ] {
             assert!(parse_dependencies(s).is_err(), "{s:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn strips_utf8_bom() {
+        let recs = parse("\u{feff}Package: R6\nVersion: 2.5.1\n").unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].get("Package"), Some("R6"));
     }
 }

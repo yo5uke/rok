@@ -469,12 +469,17 @@ fn parse_dependency(
 /// Splits `owner/repo`. Both parts must be non-empty and use GitHub's allowed characters.
 pub fn parse_github(s: &str) -> Option<(String, String)> {
     let (owner, repo) = s.split_once('/')?;
-    let ok = |p: &str| {
-        !p.is_empty()
-            && p.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    (ok(owner) && ok(repo)).then(|| (owner.to_string(), repo.to_string()))
+    let owner_ok = !owner.is_empty()
+        && owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    let repo_ok = !repo.is_empty()
+        && repo != "."
+        && repo != ".."
+        && repo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (owner_ok && repo_ok).then(|| (owner.to_string(), repo.to_string()))
 }
 
 fn table<'a>(t: &'a toml::Table, key: &str) -> Result<Option<&'a toml::Table>, ManifestError> {
@@ -971,5 +976,16 @@ suggest = ["officer", "flextable"]
         doc.set_dependency("fixest", &DependencySpec::cran(Constraint::any()));
         let m = Manifest::parse(&doc.to_string()).unwrap();
         assert_eq!(m.dependencies.len(), 1);
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_github_refs() {
+        assert_eq!(
+            parse_github("owner/pkg.name"),
+            Some(("owner".into(), "pkg.name".into()))
+        );
+        for bad in ["../repo", "o.w/repo", "owner/..", "owner/."] {
+            assert_eq!(parse_github(bad), None, "{bad:?}");
+        }
     }
 }

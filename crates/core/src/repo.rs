@@ -76,32 +76,36 @@ impl<'a> Repositories<'a> {
 
     fn load(&self, contrib: &str, label: &str) -> Result<Option<Index>, RepoError> {
         let path = self.cache.join(cache_name(contrib)).join("PACKAGES.gz");
+        let gunzip_text = |b: &[u8]| -> Option<String> {
+            let mut text = String::new();
+            flate2::read::GzDecoder::new(b)
+                .read_to_string(&mut text)
+                .ok()?;
+            Some(text)
+        };
         let age = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| SystemTime::now().duration_since(t).ok());
-        let cached = std::fs::read(&path).ok();
-        let bytes = match (&cached, age) {
-            (Some(b), Some(age)) if age < MAX_AGE => b.clone(),
-            _ => match self.http.get_bytes(&format!("{contrib}/PACKAGES.gz"), None) {
+        let cached = std::fs::read(&path).ok().and_then(|b| gunzip_text(&b));
+        let text = match (cached, age) {
+            (Some(t), Some(age)) if age < MAX_AGE => t,
+            (cached, _) => match self.http.get_bytes(&format!("{contrib}/PACKAGES.gz"), None) {
                 Ok(b) => {
+                    let t = gunzip_text(&b).ok_or_else(|| RepoError::BadIndex {
+                        url: format!("{contrib}/PACKAGES.gz"),
+                    })?;
                     crate::fsutil::write_atomic(&path, &b).map_err(|source| RepoError::Io {
                         path: path.clone(),
                         source,
                     })?;
-                    b
+                    t
                 }
                 Err(HttpError::Status { status: 404, .. }) => return Ok(None),
                 // Offline: an older copy is better than nothing.
                 Err(e) => cached.ok_or(e)?,
             },
         };
-        let mut text = String::new();
-        flate2::read::GzDecoder::new(bytes.as_slice())
-            .read_to_string(&mut text)
-            .map_err(|_| RepoError::BadIndex {
-                url: format!("{contrib}/PACKAGES.gz"),
-            })?;
         Ok(Some(Index::parse_repository(label, &text)))
     }
 }

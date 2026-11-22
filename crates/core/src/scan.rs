@@ -432,9 +432,17 @@ impl Rule {
                 .transpose()
         };
         let condition = match (text("file")?, text("chunk")?, text("call")?) {
-            (Some(exts), None, None) => Condition::File(exts),
+            (Some(exts), None, None) => {
+                if exts.is_empty() {
+                    return Err("`file` must not be empty".into());
+                }
+                Condition::File(exts)
+            }
             (None, Some(c), None) if c.len() == 1 => Condition::Chunk(c[0].to_ascii_lowercase()),
             (None, None, Some(names)) => {
+                if names.is_empty() {
+                    return Err("`call` must not be empty".into());
+                }
                 let arg = match text("arg")? {
                     None => None,
                     Some(a) if a.len() == 1 => Some(ArgCondition {
@@ -822,7 +830,10 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             {
                 walk(root, &path, out);
             }
-        } else if extension(&path).is_some() && !(dir == root && name.starts_with('.')) {
+        } else if kind.is_file()
+            && extension(&path).is_some()
+            && !(dir == root && name.starts_with('.'))
+        {
             out.push(path);
         }
     }
@@ -1157,5 +1168,18 @@ suffix = ".svg""#
         let names: BTreeSet<String> = ["sf".to_string()].into();
         assert_eq!(new_since_last_time(root, &names).unwrap(), ["sf"]);
         assert!(new_since_last_time(root, &names).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejects_empty_rule_arrays() {
+        let bad_file = toml::toml! {
+            file = []
+        };
+        assert!(Rule::new(&bad_file, vec!["rmarkdown".into()], false).is_err());
+
+        let bad_call = toml::toml! {
+            call = []
+        };
+        assert!(Rule::new(&bad_call, vec!["pkg".into()], false).is_err());
     }
 }

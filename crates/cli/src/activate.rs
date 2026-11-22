@@ -10,7 +10,6 @@
 //! stops R.
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use std::collections::BTreeSet;
@@ -46,7 +45,7 @@ pub fn activate(
     r_home: &Path,
     interactive: bool,
     choice: Option<SyncChoice>,
-) -> anyhow::Result<ExitCode> {
+) -> anyhow::Result<u8> {
     let start = Instant::now();
     let project = find_project(None)?;
     let (_, manifest) = project.read_manifest()?;
@@ -72,11 +71,7 @@ pub fn activate(
         std::fs::create_dir_all(&isolated)?;
         println!("library={}", isolated.display());
         explain_r_mismatch(ui, &env, &manifest, &r, interactive);
-        return Ok(if strict {
-            ExitCode::from(STRICT)
-        } else {
-            ExitCode::SUCCESS
-        });
+        return Ok(if strict { STRICT } else { 0 });
     }
     let library = project.library(&minor, &env.platform);
     println!("library={}", library.display());
@@ -136,7 +131,7 @@ pub fn activate(
             ));
             suggest_new(ui, &project.root, &manifest, Some(l));
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(0);
     }
 
     let what = if declared.is_none() {
@@ -153,19 +148,19 @@ pub fn activate(
                     "rok: {name}: {what}; R is not interactive, so it was not synced."
                 ));
                 ui.bullet("Run `rok::sync()` (or `rok sync` in a terminal) to sync.");
-                return Ok(ExitCode::SUCCESS);
+                return Ok(0);
             }
             NonInteractive::Error => {
                 ui.error(&format!("rok: {name}: {what}."));
                 ui.bullet("Run `rok sync` before running R non-interactively.");
-                return Ok(ExitCode::from(STRICT));
+                return Ok(STRICT);
             }
             NonInteractive::Auto => {}
         }
     } else if manifest.sync.on_startup == OnStartup::Notify {
         ui.warn(&format!("rok: {name}: {what}."));
         ui.bullet("Run `rok::sync()` to sync.");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(0);
     }
 
     // rok.lock first, if rok.toml changed.
@@ -195,7 +190,7 @@ pub fn activate(
                         "rok: could not update rok.lock, so nothing was synced: {e}"
                     ));
                     ui.bullet("Run `rok::sync()` once the problem is fixed.");
-                    return Ok(ExitCode::SUCCESS);
+                    return Ok(0);
                 }
             }
         }
@@ -252,7 +247,7 @@ pub fn activate(
             ui.info(&format!(
                 "rok: {name} was not synced. Run `rok::sync()` when you are ready."
             ));
-            return Ok(ExitCode::SUCCESS);
+            return Ok(0);
         }
         SyncChoice::Binaries => {
             let excluded = sources
@@ -329,7 +324,7 @@ pub fn activate(
             plural(total)
         ));
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
 /// Suggests declaring the packages the code newly uses (requirements chapter 8): only changed
@@ -354,13 +349,13 @@ fn suggest_new(ui: &Ui, root: &Path, manifest: &Manifest, lock: Option<&Lockfile
 }
 
 /// Hands a question to activate.R.
-fn ask(question: &str, options: &[(&str, &str)]) -> anyhow::Result<ExitCode> {
+fn ask(question: &str, options: &[(&str, &str)]) -> anyhow::Result<u8> {
     println!("choice=sync");
     println!("question={question}");
     for (value, label) in options {
         println!("option={value}\t{label}");
     }
-    Ok(ExitCode::from(QUESTION))
+    Ok(QUESTION)
 }
 
 /// The message for a session whose R has another minor version than the project's

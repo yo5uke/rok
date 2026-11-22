@@ -3,7 +3,7 @@
 //! A thin wrapper over a blocking `ureq` agent. Requests follow redirects (P3M redirects
 //! downloads to a CDN), honour the usual proxy variables, and return errors that name the URL.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use crate::transfer::Transfers;
 const MAX_BODY: u64 = 512 * 1024 * 1024;
 /// Largest file rok downloads to disk (R itself is about 110 MB).
 const MAX_DOWNLOAD: u64 = 4 * 1024 * 1024 * 1024;
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(150), Duration::from_millis(450)];
 
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
@@ -75,6 +76,8 @@ impl Http {
             ureq::Agent::config_builder()
                 .user_agent(format!("rok/{}", env!("CARGO_PKG_VERSION")))
                 .timeout_connect(Some(Duration::from_secs(30)))
+                .timeout_send_request(Some(Duration::from_secs(30)))
+                .timeout_recv_response(Some(Duration::from_secs(30)))
                 .timeout_global(Some(Duration::from_secs(600)))
                 .proxy(ureq::Proxy::try_from_env())
                 .http_status_as_error(false)
@@ -97,20 +100,21 @@ impl Http {
 
     /// GET `url` with extra headers (such as `Authorization`) and return the body.
     pub fn get_with(&self, url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, HttpError> {
-        let transport = |source| HttpError::Transport {
-            url: url.to_string(),
-            source: Box::new(source),
-        };
-        let mut req = self.agent.get(url);
-        for (k, v) in headers {
-            req = req.header(*k, *v);
-        }
-        let mut resp = Self::success(url, req.call())?;
-        resp.body_mut()
-            .with_config()
-            .limit(MAX_BODY)
-            .read_to_vec()
-            .map_err(transport)
+        retry(|| {
+            let mut req = self.agent.get(url);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let mut resp = Self::success(url, req.call())?;
+            resp.body_mut()
+                .with_config()
+                .limit(MAX_BODY)
+                .read_to_vec()
+                .map_err(|source| HttpError::Transport {
+                    url: url.to_string(),
+                    source: Box::new(source),
+                })
+        })
     }
 
     /// GET `url` with extra headers. Any status is returned, with the headers and the body
@@ -120,23 +124,25 @@ impl Http {
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<(Head, Vec<u8>), HttpError> {
-        let transport = |source| HttpError::Transport {
-            url: url.to_string(),
-            source: Box::new(source),
-        };
-        let mut req = self.agent.get(url);
-        for (k, v) in headers {
-            req = req.header(*k, *v);
-        }
-        let mut resp = req.call().map_err(transport)?;
-        let head = Self::head_from(&resp);
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_BODY)
-            .read_to_vec()
-            .map_err(transport)?;
-        Ok((head, body))
+        retry(|| {
+            let transport = |source| HttpError::Transport {
+                url: url.to_string(),
+                source: Box::new(source),
+            };
+            let mut req = self.agent.get(url);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let mut resp = req.call().map_err(transport)?;
+            let head = Self::head_from(&resp);
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(MAX_BODY)
+                .read_to_vec()
+                .map_err(transport)?;
+            Ok((head, body))
+        })
     }
 
     /// GET `url` and return the body, reporting the progress to `transfers` as `name`.
@@ -146,7 +152,7 @@ impl Http {
         name: &str,
         transfers: &dyn Transfers,
     ) -> Result<Vec<u8>, HttpError> {
-        let mut resp = Self::success(url, self.agent.get(url).call())?;
+        let mut resp = retry(|| Self::success(url, self.agent.get(url).call()))?;
         transfers.start(name, resp.body().content_length());
         let mut reader = Tracked {
             inner: resp.body_mut().with_config().limit(MAX_BODY).reader(),
@@ -172,7 +178,7 @@ impl Http {
         name: &str,
         transfers: &dyn Transfers,
     ) -> Result<u64, HttpError> {
-        let mut resp = Self::success(url, self.agent.get(url).call())?;
+        let mut resp = retry(|| Self::success(url, self.agent.get(url).call()))?;
         let io = |source| HttpError::Io {
             path: path.to_path_buf(),
             source,
@@ -184,7 +190,19 @@ impl Http {
             name,
             transfers,
         };
-        let size = std::io::copy(&mut reader, &mut file).map_err(io)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| HttpError::Transport {
+                url: url.to_string(),
+                source: Box::new(e.into()),
+            })?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(io)?;
+            size += n as u64;
+        }
         file.sync_all().map_err(io)?;
         Ok(size)
     }
@@ -210,22 +228,26 @@ impl Http {
 
     /// HEAD `url`. Any status is returned as a [`Head`]; only transport failures are errors.
     pub fn head(&self, url: &str, user_agent: Option<&str>) -> Result<Head, HttpError> {
-        let mut req = self.agent.head(url);
-        if let Some(ua) = user_agent {
-            req = req.header("User-Agent", ua);
-        }
-        Self::head_of(url, req.call())
+        retry(|| {
+            let mut req = self.agent.head(url);
+            if let Some(ua) = user_agent {
+                req = req.header("User-Agent", ua);
+            }
+            Self::head_of(url, req.call())
+        })
     }
 
     /// GET `url` without following a redirect, returning the status and headers only. P3M
     /// answers a package request with a redirect whose headers say whether the file is a
     /// binary; this reads them in one round trip.
     pub fn get_headers(&self, url: &str, user_agent: Option<&str>) -> Result<Head, HttpError> {
-        let mut req = self.no_redirect.get(url);
-        if let Some(ua) = user_agent {
-            req = req.header("User-Agent", ua);
-        }
-        Self::head_of(url, req.call())
+        retry(|| {
+            let mut req = self.no_redirect.get(url);
+            if let Some(ua) = user_agent {
+                req = req.header("User-Agent", ua);
+            }
+            Self::head_of(url, req.call())
+        })
     }
 
     fn head_of(
@@ -266,5 +288,61 @@ impl<R: Read> Read for Tracked<'_, R> {
             self.transfers.advance(self.name, n as u64);
         }
         Ok(n)
+    }
+}
+
+fn retry<T>(mut f: impl FnMut() -> Result<T, HttpError>) -> Result<T, HttpError> {
+    let mut delays = RETRY_DELAYS.iter();
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_transient(&e) => match delays.next() {
+                Some(d) => std::thread::sleep(*d),
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn is_transient(err: &HttpError) -> bool {
+    match err {
+        HttpError::Status { status, .. } => matches!(status, 502..=504),
+        HttpError::Transport { source, .. } => match source.as_ref() {
+            // The whole request took too long (10 min): trying again would only wait as long.
+            ureq::Error::Timeout(t) => *t != ureq::Timeout::Global,
+            ureq::Error::ConnectionFailed => true,
+            ureq::Error::Io(io) => io.kind() != std::io::ErrorKind::ConnectionRefused,
+            _ => false,
+        },
+        HttpError::Io { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_only_transient_failures() {
+        let transport = |e: ureq::Error| HttpError::Transport {
+            url: "https://example.org".into(),
+            source: Box::new(e),
+        };
+        let status = |status: u16| HttpError::Status {
+            url: "https://example.org".into(),
+            status,
+        };
+        assert!(is_transient(&status(503)));
+        assert!(!is_transient(&status(404)));
+        assert!(is_transient(&transport(ureq::Error::Timeout(
+            ureq::Timeout::Connect
+        ))));
+        assert!(!is_transient(&transport(ureq::Error::Timeout(
+            ureq::Timeout::Global
+        ))));
+        assert!(!is_transient(&transport(ureq::Error::Io(
+            std::io::ErrorKind::ConnectionRefused.into()
+        ))));
     }
 }

@@ -1,3 +1,29 @@
+# rok (development version)
+
+* When a command fails, its error is raised as R's error (`conditionMessage()` gives it)
+  and shown once, instead of being shown and followed by "rok could not complete the
+  command".
+* Arguments are checked in R: package names, paths and versions must be non-empty strings.
+* `status()` returns data frames with their columns even when there are no problems or
+  packages.
+* `rok_binary()` picks up a changed `rok.binary` option or `ROK_BINARY` within the session,
+  and skips a directory given as the binary.
+* `setup()` says why a download failed, waits longer for slow connections, and stops on a
+  machine rok has no binary for (Windows on ARM uses the x86_64 binary, as before).
+* On Windows, arguments that end in a backslash (`C:\data\`) reach the rok program intact.
+* In RStudio and Positron, messages are colored; in their terminals, `init()` no longer
+  calls IDE functions that only the console has.
+* Downloads are retried after a brief network failure, and their progress shows small
+  files in KiB and the download speed.
+* `status()` reports a package built with other environment variables than `rok.lock`
+  records, and changes to `[unmanaged]`.
+* `rok.lock` keeps an unmanaged package that is not installed yet, instead of dropping it.
+* `update()` that changes nothing leaves `rok.toml` and `rok.lock` alone (so `undo()` still
+  undoes the step before).
+* Damaged files in rok's cache (package indexes, R's release list) are downloaded again
+  instead of failing.
+* `rok.lock` with an invalid package name or `remote-subdir` (such as `../x`) is rejected.
+
 # rok 0.2.1
 
 * Functions called from a subfolder of a project (R's working directory below the project

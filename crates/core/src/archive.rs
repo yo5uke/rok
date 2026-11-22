@@ -10,10 +10,15 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<(), String> {
     if bytes.starts_with(b"PK\x03\x04") {
         unzip(std::io::Cursor::new(bytes), dest)
     } else {
-        tar::Archive::new(flate2::read::GzDecoder::new(bytes))
-            .unpack(dest)
-            .map_err(|e| e.to_string())
+        untar(bytes, dest)
     }
+}
+
+/// Unpacks a `.tar.gz` into `dest`.
+pub fn untar(reader: impl Read, dest: &Path) -> Result<(), String> {
+    tar::Archive::new(flate2::read::GzDecoder::new(reader))
+        .unpack(dest)
+        .map_err(|e| e.to_string())
 }
 
 /// Unpacks a `.zip` into `dest`.
@@ -68,6 +73,23 @@ mod tests {
         zip.write_all(b"x").unwrap();
         let bytes = zip.finish().unwrap().into_inner();
         let _ = unpack(&bytes, &t.path().join("d"));
+        assert!(!t.path().join("evil").exists());
+
+        // Tar entries with `..` must fail without writing outside `dest`.
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        let raw_name = b"a/../../evil";
+        header.as_old_mut().name[..raw_name.len()].copy_from_slice(raw_name);
+        header.set_cksum();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(header.as_bytes()).unwrap();
+        let mut block = [0u8; 512];
+        block[0] = b'x';
+        gz.write_all(&block).unwrap();
+        gz.write_all(&[0u8; 1024]).unwrap();
+        let bytes = gz.finish().unwrap();
+        let _ = unpack(&bytes, &t.path().join("d2"));
         assert!(!t.path().join("evil").exists());
     }
 }

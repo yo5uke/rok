@@ -5,6 +5,7 @@ stopifnot(
   identical(rok:::rust_target("Linux", "aarch64"), "aarch64-unknown-linux-musl"),
   identical(rok:::rust_target("Darwin", "arm64"), "aarch64-apple-darwin"),
   identical(rok:::rust_target("Windows", "x86_64"), "x86_64-pc-windows-msvc"),
+  identical(rok:::rust_target("Windows", "aarch64"), "x86_64-pc-windows-msvc"),
   identical(
     rok:::release_file("0.1.0", "x86_64-unknown-linux-musl"),
     "https://github.com/yo5uke/rok/releases/download/v0.1.0/rok-x86_64-unknown-linux-musl.tar.gz"
@@ -19,7 +20,8 @@ stopifnot(
   !rok:::same_version("0.2.0", "0.2.0.9000"),
   rok:::is_dev_version("0.2.0.9000"),
   !rok:::is_dev_version("0.2.1"),
-  identical(rok:::opt("--depth", 2), c("--depth", "2"))
+  identical(rok:::opt("--depth", 2), c("--depth", "2")),
+  inherits(tryCatch(rok:::rust_target("Linux", "riscv64"), error = identity), "error")
 )
 
 # Questions are asked in the console even when the askYesNo option is a dialog (as in Positron
@@ -57,11 +59,17 @@ local({
   )
 })
 
+restore_env <- function(old) {
+  for (nm in names(old)) {
+    if (is.na(old[[nm]])) Sys.unsetenv(nm) else do.call(Sys.setenv, as.list(old[nm]))
+  }
+}
+
 bin <- Sys.getenv("ROK_TEST_BINARY")
 if (nzchar(bin) && file.exists(bin)) {
   home <- tempfile("rok-test-")
   dir.create(home)
-  old <- Sys.getenv(c("ROK_DATA_DIR", "ROK_CACHE_DIR"))
+  old <- Sys.getenv(c("ROK_DATA_DIR", "ROK_CACHE_DIR"), unset = NA)
   Sys.setenv(ROK_DATA_DIR = file.path(home, "data"), ROK_CACHE_DIR = file.path(home, "cache"))
   op <- options(rok.yes = TRUE, rok.binary = NULL)
 
@@ -72,6 +80,17 @@ if (nzchar(bin) && file.exists(bin)) {
     identical(rok::rok_binary(), normalizePath(paths$binary))
   )
 
+  # Changing rok.binary (or pointing it at a directory) takes effect even after caching.
+  if (.Platform$OS.type == "unix") {
+    fake_bin <- file.path(home, "other-rok")
+    writeLines("#!/bin/sh\necho 'rok 99.0.0'", fake_bin)
+    Sys.chmod(fake_bin, "755")
+    options(rok.binary = fake_bin)
+    stopifnot(grepl("99.0.0", tryCatch(rok::rok_binary(), error = conditionMessage), fixed = TRUE))
+    options(rok.binary = home)
+    stopifnot(identical(rok::rok_binary(), normalizePath(paths$binary)))
+  }
+
   # A question the binary hands back is answered here (rok.yes) and the command runs again.
   res <- rok:::rok_call(c("r", "list"))
   stopifnot(identical(res$command, "r list"))
@@ -80,9 +99,10 @@ if (nzchar(bin) && file.exists(bin)) {
   out <- tempfile()
   status <- suppressMessages(rok:::run_watched(paths$binary, c("r", "list", "--json"), out))
   stopifnot(identical(status, 0L), grepl('"r list"', paste(readLines(out), collapse = "")))
+  unlink(out)
 
   options(op)
-  do.call(Sys.setenv, as.list(old))
+  restore_env(old)
   unlink(home, recursive = TRUE)
 }
 
@@ -90,7 +110,7 @@ if (nzchar(bin) && file.exists(bin)) {
 if (nzchar(bin) && file.exists(bin) && .Platform$OS.type == "unix") {
   home <- tempfile("rok test ")
   dir.create(home)
-  old <- Sys.getenv(c("ROK_DATA_DIR", "ROK_CACHE_DIR"))
+  old <- Sys.getenv(c("ROK_DATA_DIR", "ROK_CACHE_DIR"), unset = NA)
   Sys.setenv(ROK_DATA_DIR = file.path(home, "data"), ROK_CACHE_DIR = file.path(home, "cache"))
   op <- options(rok.binary = bin)
   res <- tryCatch(
@@ -100,7 +120,7 @@ if (nzchar(bin) && file.exists(bin) && .Platform$OS.type == "unix") {
   # Outside a project the command fails; what matters is that no shell ran `echo`.
   stopifnot(is.character(res), !file.exists("0.13"))
   options(op)
-  do.call(Sys.setenv, as.list(old))
+  restore_env(old)
   unlink(home, recursive = TRUE)
 }
 
@@ -121,6 +141,7 @@ if (.Platform$OS.type == "unix") {
   }
   watch <- function(program, start_limit = 120) {
     out <- tempfile()
+    on.exit(unlink(c(program, out)), add = TRUE)
     shown <- character()
     status <- withCallingHandlers(
       rok:::run_watched(program, character(), out, start_limit = start_limit),
@@ -144,6 +165,29 @@ if (.Platform$OS.type == "unix") {
     identical(ok$out, "{}"),
     "\r  Downloading 2 packages 1/2" %in% ok$shown,
     "  Downloaded 2 packages\n" %in% ok$shown
+  )
+
+  # The error a command fails with is held back for rok_call() to raise (shown once); an
+  # error the command went on after is shown.
+  failed <- watch(fake(c(
+    "printf '\\342\\234\\226 Could not do it\\n' >> \"$ev\"",
+    "echo '  because of this' >> \"$ev\"",
+    "printf '\\001exit 1\\n' >> \"$ev\""
+  )))
+  stopifnot(
+    identical(failed$status, 1L),
+    !any(grepl("Could not do it", failed$shown, fixed = TRUE)),
+    identical(rok:::the$last_error, "Could not do it\nbecause of this")
+  )
+  went_on <- watch(fake(c(
+    "printf '\\342\\234\\226 One build failed\\n' >> \"$ev\"",
+    "echo 'The rest is done' >> \"$ev\"",
+    "printf '\\001exit 0\\n' >> \"$ev\""
+  )))
+  stopifnot(
+    identical(went_on$status, 0L),
+    "\u2716 One build failed\n" %in% went_on$shown,
+    is.null(rok:::the$last_error)
   )
 
   needs <- watch(fake("printf '\\001exit 2\\n' >> \"$ev\""))
@@ -186,6 +230,7 @@ if (.Platform$OS.type == "unix" && !is.null(rok:::sha256_fun())) local({
   get <- function(...) {
     dir <- tempfile("download-")
     dir.create(dir)
+    on.exit(unlink(dir, recursive = TRUE), add = TRUE)
     tryCatch(rok:::download_binary(url, dir, ...), error = conditionMessage)
   }
 

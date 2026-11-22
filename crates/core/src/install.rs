@@ -226,16 +226,9 @@ impl Context<'_> {
             self.r.version.minor(),
             self.platform.library_tag()
         );
-        if !env.is_empty() {
-            let mut h = Sha256::new();
-            for (k, v) in env {
-                h.update(k.as_bytes());
-                h.update(b"=");
-                h.update(v.as_bytes());
-                h.update(b"\n");
-            }
+        if let Some(hash) = env_hash(env) {
             key.push('-');
-            key.push_str(&hex(&h.finalize())[..8]);
+            key.push_str(&hash);
         }
         key
     }
@@ -335,7 +328,10 @@ impl Context<'_> {
                         }),
                         200..=399 if head.header("x-package-type") == Some("binary") => {
                             Ok(Plan::Binary {
-                                url: head.header("location").unwrap_or(&url).to_string(),
+                                url: head
+                                    .header("location")
+                                    .map(|l| resolve_location(&url, l))
+                                    .unwrap_or(url),
                                 key: self
                                     .binary_key()
                                     .expect("P3M has binaries for this machine"),
@@ -599,9 +595,8 @@ impl Context<'_> {
         }
         let bytes = self.github.tarball(owner, repo, commit)?;
         let unpack = dir.join(format!("gh-{}", w.name));
-        tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()))
-            .unpack(&unpack)
-            .map_err(io_err(&unpack))?;
+        crate::archive::untar(bytes.as_slice(), &unpack)
+            .map_err(|e| io_err(&unpack)(std::io::Error::other(e)))?;
         let top = std::fs::read_dir(&unpack)
             .map_err(io_err(&unpack))?
             .flatten()
@@ -619,7 +614,12 @@ impl Context<'_> {
             }));
         }
         let source = unpack.join(&w.name);
-        std::fs::rename(&package, &source).map_err(io_err(&source))?;
+        if package != source {
+            if source.exists() {
+                let _ = std::fs::remove_dir_all(&source);
+            }
+            std::fs::rename(&package, &source).map_err(io_err(&source))?;
+        }
         Ok(source)
     }
 
@@ -804,23 +804,33 @@ pub fn link(
         fsutil::remove_link(&path).map_err(io_err(&path))?;
         report.removed.push(name);
     }
+    if !to_link.is_empty() {
+        remove_stale_tmp_links(library, STALE_TMP_LINK);
+    }
     for (name, target) in to_link {
         let path = library.join(&name);
         // Create the new link beside the old entry, then swap it in.
-        let tmp = library.join(format!(".{name}.rok-tmp"));
+        let tmp = library.join(format!(".{name}.rok-tmp-{}", std::process::id()));
         if fsutil::link_target(&tmp).is_some() {
             let _ = fsutil::remove_link(&tmp);
         }
         fsutil::link_dir(&target, &tmp).map_err(io_err(&tmp))?;
-        if fsutil::link_target(&path).is_some() {
-            // Windows cannot rename onto an existing directory, which a junction is.
-            if cfg!(windows) {
-                fsutil::remove_link(&path).map_err(io_err(&path))?;
+        let swap = || -> Result<(), InstallError> {
+            if fsutil::link_target(&path).is_some() {
+                // Windows cannot rename onto an existing directory, which a junction is.
+                if cfg!(windows) {
+                    fsutil::remove_link(&path).map_err(io_err(&path))?;
+                }
+            } else if path.is_dir() {
+                std::fs::remove_dir_all(&path).map_err(io_err(&path))?;
             }
-        } else if path.is_dir() {
-            std::fs::remove_dir_all(&path).map_err(io_err(&path))?;
+            std::fs::rename(&tmp, &path).map_err(io_err(&path))?;
+            Ok(())
+        };
+        if let Err(e) = swap() {
+            let _ = fsutil::remove_link(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, &path).map_err(io_err(&path))?;
         report.linked.push(name);
     }
     Ok(report)
@@ -849,6 +859,36 @@ pub fn link_changes(
 
 /// The links to create and the links to remove, both sorted by name.
 type LinkPlan = (Vec<(String, PathBuf)>, Vec<String>);
+
+/// How old a temporary link must be to count as left behind: a swap in [`link`] takes a
+/// moment, so an older one is not another run's.
+const STALE_TMP_LINK: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Removes the temporary links (`.<name>.rok-tmp-<pid>`, or `.<name>.rok-tmp` from older
+/// versions) that an interrupted [`link`] left in `library`, if older than `older_than`.
+fn remove_stale_tmp_links(library: &Path, older_than: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(library) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with('.') && name.contains(".rok-tmp")) {
+            continue;
+        }
+        let path = entry.path();
+        let stale = std::fs::symlink_metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= older_than);
+        if stale && fsutil::link_target(&path).is_some() {
+            let _ = fsutil::remove_link(&path);
+        }
+    }
+}
 
 fn link_plan(
     library: &Path,
@@ -981,6 +1021,52 @@ fn git_key(build_key: &str) -> String {
 /// The end of the cache key of a package built from a GitHub commit.
 pub fn github_key_suffix(commit: &str) -> String {
     format!("-gh-{}", &commit[..12.min(commit.len())])
+}
+
+/// The 8-hex digest of build-time environment variables, if any.
+fn env_hash(env: &BTreeMap<String, String>) -> Option<String> {
+    if env.is_empty() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    for (k, v) in env {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+        h.update(b"\n");
+    }
+    Some(hex(&h.finalize())[..8].to_string())
+}
+
+/// Whether a cache `key` for a linked package matches the recorded `env`. Binary keys
+/// (without `-source`) do not depend on build environment variables and always match.
+pub fn source_env_matches(key: &str, env: &BTreeMap<String, String>) -> bool {
+    let Some((_, after)) = key.split_once("-source") else {
+        return true;
+    };
+    let actual = after
+        .strip_prefix('-')
+        .map(|s| s.split('-').next().unwrap_or(""))
+        .filter(|t| !matches!(*t, "" | "repo" | "gh" | "git"));
+    actual == env_hash(env).as_deref()
+}
+
+/// Resolves a redirect `Location` header against the request URL when relative.
+fn resolve_location(base: &str, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.to_string();
+    }
+    if let Some((scheme, rest)) = base.split_once("://") {
+        if location.starts_with("//") {
+            return format!("{scheme}:{location}");
+        }
+        let origin_end = rest.find('/').map_or(base.len(), |i| scheme.len() + 3 + i);
+        if location.starts_with('/') {
+            return format!("{}{location}", &base[..origin_end]);
+        }
+    }
+    let dir_end = base.rfind('/').map_or(base.len(), |i| i + 1);
+    format!("{}{location}", &base[..dir_end])
 }
 
 /// Checks a download against the expected SHA-256, if there is one.
@@ -1156,6 +1242,26 @@ mod tests {
             link_changes(&lib, &wanted, &cache).unwrap(),
             LinkReport::default()
         );
+    }
+
+    #[test]
+    fn removes_only_stale_tmp_links() {
+        let t = tempfile::tempdir().unwrap();
+        let (cache, lib) = (t.path().join("cache"), t.path().join("lib"));
+        std::fs::create_dir_all(cache.join("a")).unwrap();
+        std::fs::create_dir_all(lib.join(".userdir.rok-tmp")).unwrap();
+        for name in [".a.rok-tmp", ".a.rok-tmp-123"] {
+            fsutil::link_dir(&cache.join("a"), &lib.join(name)).unwrap();
+        }
+        // Fresh links may be another run's swap.
+        remove_stale_tmp_links(&lib, STALE_TMP_LINK);
+        assert!(fsutil::link_target(&lib.join(".a.rok-tmp-123")).is_some());
+        remove_stale_tmp_links(&lib, std::time::Duration::ZERO);
+        assert!(fsutil::link_target(&lib.join(".a.rok-tmp")).is_none());
+        assert!(fsutil::link_target(&lib.join(".a.rok-tmp-123")).is_none());
+        // Only links are removed, never a directory.
+        assert!(lib.join(".userdir.rok-tmp").is_dir());
+        assert!(cache.join("a").is_dir());
     }
 
     #[test]

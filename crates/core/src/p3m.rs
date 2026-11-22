@@ -225,7 +225,10 @@ impl P3m {
             .join(name)
             .join(version.as_str());
         if let Ok(h) = std::fs::read_to_string(&path) {
-            return Ok(Some(h.trim().to_string()));
+            let h = h.trim();
+            if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(Some(h.to_ascii_lowercase()));
+            }
         }
         let Some(info) = self.package_info(name)? else {
             return Ok(None);
@@ -293,7 +296,11 @@ impl P3m {
                 url.push_str("&pkgname=");
                 url.push_str(n);
             }
-            let body = self.http.get_bytes(&url, None)?;
+            let body = match self.http.get_bytes(&url, None) {
+                Ok(b) => b,
+                Err(_) if chunk.iter().all(|n| cached.contains_key(*n)) => continue,
+                Err(e) => return Err(e.into()),
+            };
             let r: Response = serde_json::from_slice(&body).map_err(|e| P3mError::Response {
                 url: url.clone(),
                 message: e.to_string(),
@@ -305,8 +312,6 @@ impl P3m {
             for e in r.requirements {
                 cached.insert(e.name, (now, e.requirements.packages));
             }
-        }
-        if !stale.is_empty() {
             write_atomic(&path, &serde_json::to_vec(&cached).expect("serializable"))?;
         }
         Ok(names
@@ -423,22 +428,16 @@ impl P3m {
             return Err(SnapshotError::InvalidDate(date.to_string()).into());
         }
         let path = self.cache.join("cran").join(date).join("PACKAGES.gz");
-        let gz = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let url = format!("{}/src/contrib/PACKAGES.gz", self.cran_url(date));
-                let bytes = self.http.get_bytes(&url, None)?;
-                // Check that the download is a readable index before caching it forever.
-                let text = gunzip(&bytes).map_err(|message| P3mError::Response { url, message })?;
-                write_atomic(&path, &bytes)?;
-                return Ok(Index::parse(date, &text));
-            }
-            Err(e) => return Err(io_err(&path)(e)),
-        };
-        let text = gunzip(&gz).map_err(|message| P3mError::Response {
-            url: path.display().to_string(),
-            message,
-        })?;
+        if let Ok(gz) = std::fs::read(&path)
+            && let Ok(text) = gunzip(&gz)
+        {
+            return Ok(Index::parse(date, &text));
+        }
+        let url = format!("{}/src/contrib/PACKAGES.gz", self.cran_url(date));
+        let bytes = self.http.get_bytes(&url, None)?;
+        // Check that the download is a readable index before caching it forever.
+        let text = gunzip(&bytes).map_err(|message| P3mError::Response { url, message })?;
+        write_atomic(&path, &bytes)?;
         Ok(Index::parse(date, &text))
     }
 }
@@ -485,32 +484,35 @@ impl P3m {
     /// P3M's name for the macOS binaries of R `r_minor` on a CPU (`sonoma-arm64`,
     /// `big-sur-x86_64`), from `macos_urls` in `/__api__/status` (cached for a day).
     fn macos_name(&self, r_minor: &str, arch: Arch) -> Result<Option<String>, P3mError> {
-        let path = self.cache.join("status.json");
-        let age = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok());
-        let cached = std::fs::read(&path).ok();
-        let url = format!("{}/__api__/status", self.base);
-        let body = match (&cached, age) {
-            (Some(b), Some(age)) if age < STATUS_MAX_AGE => b.clone(),
-            _ => match self.http.get_bytes(&url, None) {
-                Ok(b) => {
-                    write_atomic(&path, &b)?;
-                    b
-                }
-                Err(e) => cached.ok_or(e)?,
-            },
-        };
         #[derive(Deserialize)]
         struct Status {
             #[serde(default)]
             macos_urls: HashMap<String, HashMap<String, String>>,
         }
-        let status: Status = serde_json::from_slice(&body).map_err(|e| P3mError::Response {
-            url,
-            message: e.to_string(),
-        })?;
+        let path = self.cache.join("status.json");
+        let url = format!("{}/__api__/status", self.base);
+        let parse = |b: &[u8]| -> Result<Status, P3mError> {
+            serde_json::from_slice(b).map_err(|e| P3mError::Response {
+                url: url.clone(),
+                message: e.to_string(),
+            })
+        };
+        let age = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok());
+        let cached = std::fs::read(&path).ok().and_then(|b| parse(&b).ok());
+        let status = match (cached, age) {
+            (Some(s), Some(age)) if age < STATUS_MAX_AGE => s,
+            (cached, _) => match self.http.get_bytes(&url, None) {
+                Ok(b) => {
+                    let s = parse(&b)?;
+                    write_atomic(&path, &b)?;
+                    s
+                }
+                Err(e) => cached.ok_or(e)?,
+            },
+        };
         let arch = match arch {
             Arch::Aarch64 => "arm64",
             Arch::X86_64 => "x86_64",
@@ -535,11 +537,9 @@ impl P3m {
             .join(dir.path.replace('/', "_"))
             .join("PACKAGES.gz");
         let label = format!("{date} ({})", dir.path);
-        if let Ok(gz) = std::fs::read(&path) {
-            let text = gunzip(&gz).map_err(|message| P3mError::Response {
-                url: path.display().to_string(),
-                message,
-            })?;
+        if let Ok(gz) = std::fs::read(&path)
+            && let Ok(text) = gunzip(&gz)
+        {
             return Ok(Index::parse(&label, &text));
         }
         let url = format!("{}/{}/PACKAGES.gz", self.cran_url(date), dir.path);
@@ -726,12 +726,12 @@ fn entry_from_record(rec: &dcf::Record) -> Result<IndexEntry, String> {
         os_type: rec.get("OS_type").map(str::to_string),
         sha256: rec
             .get("SHA256")
-            .filter(|h| h.len() == 64)
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(str::to_ascii_lowercase),
         md5: rec
             .get("Hash")
             .or_else(|| rec.get("MD5sum"))
-            .filter(|h| h.len() == 32)
+            .filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(str::to_ascii_lowercase),
         path: rec.get("Path").map(str::to_string),
         built: rec.get("Built").is_some(),

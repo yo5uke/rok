@@ -7,8 +7,30 @@ current_r_minor <- function() {
 }
 
 project_arg <- function(project) {
+  check_str(project, "project")
   c("--project", path.expand(project))
 }
+
+check_str <- function(x, arg) {
+  if (!is.character(x) || length(x) != 1L || is.na(x) || !nzchar(x)) {
+    stop("`", arg, "` must be a non-empty string.", call. = FALSE)
+  }
+}
+
+check_strs <- function(x, arg) {
+  if (!is.character(x) || anyNA(x) || any(!nzchar(x))) {
+    stop("`", arg, "` must be non-empty strings.", call. = FALSE)
+  }
+}
+
+status_packages_schema <- list(
+  name = character(),
+  version = character(),
+  source = character(),
+  snapshot = character(),
+  declared = logical(),
+  installed = character()
+)
 
 #' Create a project
 #'
@@ -36,6 +58,9 @@ project_arg <- function(project) {
 #' init(dir)
 #' list.files(dir, all.files = TRUE, no.. = TRUE)
 init <- function(path = NULL, r = NULL, name = NULL) {
+  if (!is.null(path)) check_str(path, "path")
+  if (!is.null(r)) check_str(r, "r")
+  if (!is.null(name)) check_str(name, "name")
   # Nothing is written to the working directory without asking (CRAN policy), and the first
   # init installs the binary: one question for both.
   here <- is.null(path)
@@ -95,11 +120,16 @@ init <- function(path = NULL, r = NULL, name = NULL) {
 add <- function(..., version = NULL, latest = FALSE, repo = NULL, project = ".") {
   pkgs <- c(...)
   if (!length(pkgs)) stop("Give at least one package.", call. = FALSE)
-  if (length(repo) > 1L) {
-    stop("`repo` takes the URL of one repository; CRAN packages need none.", call. = FALSE)
+  check_strs(pkgs, "...")
+  if (!is.null(version)) check_str(version, "version")
+  if (!is.null(repo)) {
+    if (length(repo) > 1L) {
+      stop("`repo` takes the URL of one repository; CRAN packages need none.", call. = FALSE)
+    }
+    check_str(repo, "repo")
   }
   advise_restart(rok_call(c(
-    "add", pkgs, opt("--version", version), if (latest) "--latest", opt("--repo", repo),
+    "add", pkgs, opt("--version", version), if (isTRUE(latest)) "--latest", opt("--repo", repo),
     project_arg(project)
   )))
 }
@@ -130,6 +160,7 @@ remove <- function(..., project = ".") {
   }
   pkgs <- c(...)
   if (!length(pkgs)) stop("Give at least one package.", call. = FALSE)
+  check_strs(pkgs, "...")
   advise_restart(rok_call(c("remove", pkgs, project_arg(project))))
 }
 
@@ -146,7 +177,7 @@ remove <- function(..., project = ".") {
 #' init(dir)
 #' sync(project = dir)
 sync <- function(locked = FALSE, project = ".") {
-  advise_restart(rok_call(c("sync", if (locked) "--locked", project_arg(project))))
+  advise_restart(rok_call(c("sync", if (isTRUE(locked)) "--locked", project_arg(project))))
 }
 
 #' Update packages
@@ -177,15 +208,17 @@ sync <- function(locked = FALSE, project = ".") {
 #' fit <- lm(dist ~ speed, data = cars)
 #' update(fit, . ~ . + I(speed^2))
 update <- function(..., to = NULL, dry_run = FALSE, project = ".") {
-  if (...length() && !is.character(..1)) {
+  if (...length() && (!is.character(..1) || is.object(..1))) {
     return(pass_through(sys.call(), parent.frame(), "update", stats::update, first = ..1))
   }
   pkgs <- c(...)
   if (...length() && !length(pkgs)) {
     stop("No packages were given; call `update()` to update the whole project.", call. = FALSE)
   }
+  if (length(pkgs)) check_strs(pkgs, "...")
+  if (!is.null(to)) check_str(to, "to")
   advise_restart(rok_call(c(
-    "update", pkgs, opt("--to", to), if (dry_run) "--dry-run", project_arg(project)
+    "update", pkgs, opt("--to", to), if (isTRUE(dry_run)) "--dry-run", project_arg(project)
   )))
 }
 
@@ -223,9 +256,9 @@ undo <- function(project = ".") {
 #' s <- status(project = dir)
 #' s$ok
 status <- function(packages = FALSE, project = ".") {
-  res <- rok_call(c("status", if (packages) "--packages", project_arg(project)))
+  res <- rok_call(c("status", if (isTRUE(packages)) "--packages", project_arg(project)))
   res$problems <- problems_df(res$problems)
-  res$packages <- records_df(res$packages)
+  res$packages <- records_df(res$packages, schema = status_packages_schema)
   invisible(res)
 }
 
@@ -243,9 +276,11 @@ status <- function(packages = FALSE, project = ".") {
 #' add("jsonlite", project = dir)
 #' why("jsonlite", project = dir)
 why <- function(pkg, project = ".") {
+  check_str(pkg, "pkg")
   res <- rok_call(c("why", pkg, project_arg(project)))
-  cat(res$lines, sep = "\n")
-  invisible(res$lines)
+  lines <- as.character(unlist(res$lines))
+  if (length(lines)) cat(lines, sep = "\n")
+  invisible(lines)
 }
 
 #' Show the dependency tree
@@ -261,9 +296,11 @@ why <- function(pkg, project = ".") {
 #' add("R6", project = dir)
 #' tree(project = dir)
 tree <- function(pkg = NULL, depth = NULL, project = ".") {
+  if (!is.null(pkg)) check_str(pkg, "pkg")
   res <- rok_call(c("tree", pkg, opt("--depth", depth), project_arg(project)))
-  cat(res$lines, sep = "\n")
-  invisible(res$lines)
+  lines <- as.character(unlist(res$lines))
+  if (length(lines)) cat(lines, sep = "\n")
+  invisible(lines)
 }
 
 #' Run a script with the project's R
@@ -285,12 +322,14 @@ tree <- function(pkg = NULL, depth = NULL, project = ".") {
 #' writeLines('cat("Hello from", R.version.string, "\\n")', script)
 #' run(script, project = dir)
 run <- function(file, args = character(), r = NULL, project = ".") {
+  check_str(file, "file")
+  if (!is.null(r)) check_str(r, "r")
   # Sync through rok_call(), which asks what needs an answer in R: the script's own run below
   # cannot (its output goes straight to the console), so it then has nothing left to ask.
   rok_call(c(project_arg(project), "run", "--prepare"))
   status <- system2(
     rok_binary(),
-    shQuote(c(project_arg(project), yes_arg(), "run", opt("--r", r), path.expand(file), args))
+    quote_args(c(project_arg(project), yes_arg(), "run", opt("--r", r), path.expand(file), args))
   )
   invisible(status)
 }
@@ -312,6 +351,8 @@ run <- function(file, args = character(), r = NULL, project = ".") {
 #' init(dir)
 #' pin_r("latest", project = dir)
 pin_r <- function(version, strategy = NULL, project = ".") {
+  check_str(version, "version")
+  if (!is.null(strategy)) check_str(strategy, "strategy")
   advise_restart(rok_call(c(
     "r", "pin", version, opt("--strategy", strategy), project_arg(project)
   )))
@@ -332,7 +373,8 @@ pin_r <- function(version, strategy = NULL, project = ".") {
 #' # Show how to install the latest R for all users (nothing is installed)
 #' install_r("latest", system = TRUE)
 install_r <- function(version = NULL, system = FALSE) {
-  invisible(rok_call(c("r", "install", version, if (system) "--system")))
+  if (!is.null(version)) check_str(version, "version")
+  invisible(rok_call(c("r", "install", version, if (isTRUE(system)) "--system")))
 }
 
 # ---- functions that rok masks ----
@@ -358,8 +400,15 @@ meant_for_base_remove <- function(exprs) {
 masked <- function(name, fallback) {
   ours <- get(name, envir = asNamespace("rok"), inherits = FALSE)
   pos <- match("package:rok", search())
-  from <- if (is.na(pos)) globalenv() else as.environment(pos + 1L)
-  f <- get0(name, envir = from, mode = "function")
+  if (is.na(pos)) {
+    # When rok is not attached, avoid picking up a wrapper in .GlobalEnv.
+    for (i in seq_along(search())[-1L]) {
+      f <- get0(name, envir = as.environment(i), mode = "function", inherits = FALSE)
+      if (!is.null(f) && !identical(f, ours)) return(f)
+    }
+    return(fallback)
+  }
+  f <- get0(name, envir = as.environment(pos + 1L), mode = "function")
   if (is.null(f) || identical(f, ours)) fallback else f
 }
 
@@ -410,6 +459,8 @@ pass_through <- function(call, env, name, fallback, first = NULL) {
 #' ), file.path(dir, "renv.lock"))
 #' import_renv(project = dir)
 import_renv <- function(file = NULL, unsupported = NULL, project = ".") {
+  if (!is.null(file)) check_str(file, "file")
+  if (!is.null(unsupported)) check_str(unsupported, "unsupported")
   invisible(rok_call(c(
     project_arg(project), "import", "renv",
     opt("--file", if (!is.null(file)) path.expand(file)),
@@ -435,6 +486,7 @@ import_renv <- function(file = NULL, unsupported = NULL, project = ".") {
 #' add("R6", project = dir)
 #' export_renv(file.path(tempdir(), "renv.lock"), project = dir)
 export_renv <- function(path = NULL, project = ".") {
+  if (!is.null(path)) check_str(path, "path")
   invisible(rok_call(c(
     project_arg(project), "export", "renv",
     opt("--output", if (!is.null(path)) path.expand(path))

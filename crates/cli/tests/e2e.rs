@@ -119,6 +119,34 @@ fn reports_unparsed_arguments_as_events() {
 }
 
 #[test]
+fn rejects_missing_explicit_project_and_marks_optional_questions() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+
+    // Explicit non-`.` `--project` that is not a project must fail rather than run outside.
+    let bad = rok(home, &["--project", "missing", "run", "--prepare"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("No rok.toml found in"));
+
+    // `--project .` outside a project still works for commands allowed outside a project.
+    let ok = json(&rok(
+        home,
+        &["--project", ".", "run", "--prepare", "--json"],
+    ));
+    assert_eq!(ok["prepared"], false);
+
+    // Optional `init` prompts (`import-renv`) set `optional: true` in JSON mode.
+    let renv_dir = home.join("has-renv");
+    std::fs::create_dir_all(&renv_dir).unwrap();
+    std::fs::write(renv_dir.join("renv.lock"), "{}").unwrap();
+    let asked = rok(home, &["init", "has-renv", "--json"]);
+    assert_eq!(asked.status.code(), Some(2));
+    let needs: serde_json::Value = serde_json::from_slice(&asked.stdout).unwrap();
+    assert_eq!(needs["needs"]["id"], "import-renv");
+    assert_eq!(needs["needs"]["optional"], true);
+}
+
+#[test]
 #[ignore = "needs the network and R"]
 fn init_add_sync_remove() {
     let t = tempfile::tempdir().unwrap();

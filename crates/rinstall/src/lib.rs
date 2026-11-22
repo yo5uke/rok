@@ -118,31 +118,34 @@ pub struct Releases {
 /// The R releases (from Posit's `versions.json`, cached for a day). Development builds
 /// (`devel`, `next`) are left out.
 pub fn releases(http: &Http, dirs: &UserDirs) -> Result<Releases, RInstallError> {
-    let path = dirs.cache.join("r").join("versions.json");
-    let cached = std::fs::read(&path).ok();
-    let age = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok());
-    let url = format!("{BUILDS_URL}/versions.json");
-    let (body, stale) = match (&cached, age) {
-        (Some(b), Some(age)) if age < RELEASES_MAX_AGE => (b.clone(), false),
-        _ => match http.get_bytes(&url, None) {
-            Ok(b) => {
-                rok_core::fsutil::write_atomic(&path, &b).map_err(io_err(&path))?;
-                (b, false)
-            }
-            Err(e) => (cached.ok_or(e)?, true),
-        },
-    };
     #[derive(serde::Deserialize)]
     struct List {
         r_versions: Vec<String>,
     }
-    let list: List = serde_json::from_slice(&body).map_err(|e| RInstallError::Response {
-        url: url.clone(),
-        message: e.to_string(),
-    })?;
+    let path = dirs.cache.join("r").join("versions.json");
+    let url = format!("{BUILDS_URL}/versions.json");
+    let parse = |b: &[u8]| -> Result<List, RInstallError> {
+        serde_json::from_slice(b).map_err(|e| RInstallError::Response {
+            url: url.clone(),
+            message: e.to_string(),
+        })
+    };
+    let cached = std::fs::read(&path).ok().and_then(|b| parse(&b).ok());
+    let age = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok());
+    let (list, stale) = match (cached, age) {
+        (Some(l), Some(age)) if age < RELEASES_MAX_AGE => (l, false),
+        (cached, _) => match http.get_bytes(&url, None) {
+            Ok(b) => {
+                let l = parse(&b)?;
+                rok_core::fsutil::write_atomic(&path, &b).map_err(io_err(&path))?;
+                (l, false)
+            }
+            Err(e) => (cached.ok_or(e)?, true),
+        },
+    };
     let mut versions: Vec<Version> = list
         .r_versions
         .iter()
@@ -458,9 +461,12 @@ pub fn install_build(
             }
         })?;
     } else {
-        tar::Archive::new(flate2::read::GzDecoder::new(file))
-            .unpack(&unpack)
-            .map_err(io_err(&unpack))?;
+        rok_core::archive::untar(std::io::BufReader::new(file), &unpack).map_err(|message| {
+            RInstallError::Broken {
+                version: version.clone(),
+                message: format!("cannot unpack {} ({message})", build.url),
+            }
+        })?;
     }
     // Windows and macOS builds unpack to `R-<version>/` with R_HOME at the top; Linux builds
     // to `<version>/` with R_HOME at `lib/R`.
@@ -538,8 +544,10 @@ pub fn relocate(dir: &Path, from: &str, to: &Path) -> Result<(), RInstallError> 
     let bin = dir.join("lib/R/bin");
     let original = bin.join("Rscript.orig");
     std::fs::rename(bin.join("Rscript"), &original).map_err(io_err(&original))?;
+    let rhome = shell_quote(&format!("{to_str}/lib/R"));
+    let orig = shell_quote(&format!("{to_str}/lib/R/bin/Rscript.orig"));
     let wrapper = format!(
-        "#!/bin/sh\n# rok: Rscript has its original R_HOME compiled in, so pass RHOME.\nRHOME=\"{to_str}/lib/R\" exec \"{to_str}/lib/R/bin/Rscript.orig\" \"$@\"\n"
+        "#!/bin/sh\n# rok: Rscript has its original R_HOME compiled in, so pass RHOME.\nRHOME={rhome} exec {orig} \"$@\"\n"
     );
     for path in [dir.join("bin/Rscript"), bin.join("Rscript")] {
         let _ = std::fs::remove_file(&path);
@@ -552,6 +560,10 @@ pub fn relocate(dir: &Path, from: &str, to: &Path) -> Result<(), RInstallError> 
         }
     }
     Ok(())
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Removes an R installed by rok.
@@ -817,11 +829,19 @@ mod tests {
         );
         let wrapper = std::fs::read_to_string(dir.join("bin/Rscript")).unwrap();
         assert!(wrapper.contains(
-            "RHOME=\"/home/me/.local/share/R/rok/r/4.4.2/lib/R\" exec \"/home/me/.local/share/R/rok/r/4.4.2/lib/R/bin/Rscript.orig\""
+            "RHOME='/home/me/.local/share/R/rok/r/4.4.2/lib/R' exec '/home/me/.local/share/R/rok/r/4.4.2/lib/R/bin/Rscript.orig'"
         ));
         assert_eq!(
             std::fs::read(dir.join("lib/R/bin/Rscript.orig")).unwrap(),
             b"\x7fELF"
+        );
+    }
+
+    #[test]
+    fn escapes_special_chars_in_rscript_wrapper() {
+        assert_eq!(
+            shell_quote("/tmp/a b/$HOME/o'neil"),
+            "'/tmp/a b/$HOME/o'\\''neil'"
         );
     }
 }

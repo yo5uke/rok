@@ -118,7 +118,7 @@ pub(crate) fn sync_library(
                     format!(
                         "`{alias}` no longer has it; rebuilt from {}@{}",
                         remote.url,
-                        &remote.sha[..remote.sha.len().min(7)]
+                        rok_core::short_sha(&remote.sha)
                     )
                 }
                 Origin::Snapshot(_) => format!("no binary for R {minor} on {}", env.platform),
@@ -190,7 +190,7 @@ pub(crate) fn explain_missing_libraries(
         ui.bullet(&format!("{name}: {}", libs.join(", ")));
     }
     if let Some(cmd) = advice.command() {
-        ui.line_plain(&format!("  Run: {cmd}"));
+        ui.hint(&format!("Run: `{cmd}`"));
         if advice.broad {
             ui.bullet(
                 "These are the development packages P3M lists; they include more than is needed, because apt could not narrow them down.",
@@ -310,7 +310,7 @@ fn init_in(ui: &Ui, dir: &Path, r: Option<String>, name: Option<String>) -> anyh
 
     // A renv project: offer to migrate it instead (requirements chapter 5).
     if dir.join(rok_core::renv::FILE_NAME).is_file()
-        && ui.confirm(
+        && ui.offer(
             "import-renv",
             "This folder has renv.lock. Migrate it to rok, keeping the same package versions?",
             true,
@@ -350,11 +350,14 @@ fn init_in(ui: &Ui, dir: &Path, r: Option<String>, name: Option<String>) -> anyh
     let rprofile_changed = project.install_startup_hook()?;
     std::fs::create_dir_all(project.library(&minor.to_string(), &env.platform))?;
 
-    ui.success(&format!("Created project `{name}` in {}", dir.display()));
+    ui.success(&format!(
+        "Created project `{name}` in {}",
+        crate::ui::home_relative(&dir)
+    ));
     ui.bullet(&format!(
         "R {minor} (using R {} at {})",
         r.version,
-        r.r_home.display()
+        crate::ui::home_relative(&r.r_home)
     ));
     ui.bullet(&format!("Snapshot {date}"));
     if let Some(text) = &ide_settings {
@@ -368,7 +371,11 @@ fn init_in(ui: &Ui, dir: &Path, r: Option<String>, name: Option<String>) -> anyh
     if rprofile_changed {
         ui.info("Added `source(\".rok/activate.R\")` to the top of your existing .Rprofile.");
     }
-    ui.info("Add packages with `rok add <package>`.");
+    ui.hint(if ui.is_r() {
+        "Add packages with `rok::add(\"<package>\")`."
+    } else {
+        "Add packages with `rok add <package>`."
+    });
     ui.result(json!({
         "command": "init",
         "root": dir,
@@ -403,7 +410,17 @@ pub(crate) fn plan_ide_settings(
         ide::positron_settings(os, r, &dir, home)
     };
     let path = root.join(ide::SETTINGS_FILE);
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let old = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            ui.warn(&format!(
+                "rok leaves {} alone: it could not be read ({e}).",
+                ide::SETTINGS_FILE
+            ));
+            return Ok(None);
+        }
+    };
     let has = |key: &str, value: &serde_json::Value| {
         jsonc::get(&old, key).ok().flatten().as_ref() == Some(value)
     };
@@ -449,7 +466,7 @@ pub(crate) fn plan_ide_settings(
     for (k, v) in &settings {
         ui.bullet(&format!("\"{k}\": {v}"));
     }
-    if !ui.confirm(
+    if !ui.offer(
         "ide-settings",
         &format!("Write them to {}?", ide::SETTINGS_FILE),
         true,
@@ -609,7 +626,14 @@ pub fn add(
     if let Some((_, url, _)) = &from_repo {
         let index = Repositories::new(&env.http, &env.dirs).source_index(url)?;
         if let Some(p) = cran.iter().find(|p| index.get(p).is_none()) {
-            bail!("{p} is not in the repository {url}.");
+            let similar = index
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(p))
+                .map(|e| e.name.clone());
+            match similar {
+                Some(s) => bail!("{p} is not in the repository {url}. Did you mean `{s}`?"),
+                None => bail!("{p} is not in the repository {url}."),
+            }
         }
     }
     let lookup = keep.newer.as_ref().unwrap_or(date);
@@ -956,7 +980,11 @@ pub fn sync(ui: &Ui, project_dir: Option<&Path>, locked: bool) -> anyhow::Result
     // sync() reads every file (startup reads only the changed ones).
     if let Ok((_, findings)) = ops::scan_findings(&project.root, &manifest, Some(&lock), Mode::Full)
     {
-        suggest_undeclared(ui, &findings, "rok add");
+        suggest_undeclared(
+            ui,
+            &findings,
+            if ui.is_r() { "rok::add" } else { "rok add" },
+        );
     }
     ui.result(report_json("sync", &changes, &report));
     Ok(())
@@ -1099,6 +1127,11 @@ pub fn update(
         .iter()
         .map(|p| declared_name(&manifest, p))
         .collect::<anyhow::Result<Vec<String>>>()?;
+    for p in &packages {
+        if old_lock.package(p).is_none() {
+            bail!("{p} is not in rok.lock.");
+        }
+    }
     let env = Env::from_env()?;
     let r = project_r(ui, &env, &manifest, Some(&old_lock))?;
     let lock_r = if old_lock.r.minor() == r.version.minor() {
@@ -1120,8 +1153,7 @@ pub fn update(
     let current = manifest.project.snapshot.clone();
     let moving_back = packages.is_empty() && target < current;
 
-    ui.step("Resolving dependencies");
-    let (new_manifest, lock) = if packages.is_empty() {
+    if packages.is_empty() {
         if moving_back {
             ui.warn(&format!("This moves the snapshot back from {current} to {target}; packages may be downgraded."));
         } else if target == current {
@@ -1129,6 +1161,9 @@ pub fn update(
         } else {
             ui.info(&format!("Moving the snapshot from {current} to {target}."));
         }
+    }
+    ui.step("Resolving dependencies");
+    let (new_manifest, lock) = if packages.is_empty() {
         doc.set_snapshot(&target);
         let m = Manifest::parse(&doc.to_string())?;
         let keep = ops::Keep {
@@ -1139,11 +1174,6 @@ pub fn update(
             ops::resolve_lock_with(&env, &project.root, &m, Some(&old_lock), &lock_r, &keep)?;
         (m, lock)
     } else {
-        for p in &packages {
-            if old_lock.package(p).is_none() {
-                bail!("{p} is not in rok.lock.");
-            }
-        }
         let keep = ops::Keep {
             unlock: packages.iter().cloned().collect(),
             newer: Some(target.clone()),
@@ -1219,7 +1249,9 @@ pub fn update(
     }
     let mut lock = lock;
     let report = sync_library(ui, &env, &project, &new_manifest, &mut lock, &r)?;
-    project.save(&doc.to_string(), &lock, true)?;
+    if new_manifest != manifest || lock != old_lock {
+        project.save(&doc.to_string(), &lock, true)?;
+    }
     summary(ui, &report, &lock, start);
     ui.result(report_json("update", &changes, &report));
     Ok(())
@@ -1270,7 +1302,7 @@ fn github_notices(
                     .unwrap_or_else(|| "new commits".to_string());
                 ui.info(&format!(
                     "{owner}/{repo} has {count} since {}; update {} with `rok update {owner}/{repo}`.",
-                    &commit[..7],
+                    rok_core::short_sha(commit),
                     p.name
                 ));
             }
@@ -1415,11 +1447,11 @@ pub fn status(ui: &Ui, project_dir: Option<&Path>, packages: bool) -> anyhow::Re
             ));
         }
         if let Some(fix) = &p.fix {
-            ui.step(&format!("→ {fix}"));
+            ui.hint(fix);
         }
     }
     if packages && let Some(l) = &lock {
-        ui.line_plain("Packages:");
+        ui.heading("Packages:");
         for p in &l.packages {
             let declared = match manifest.dependency(&p.name).map(|d| &d.source) {
                 Some(

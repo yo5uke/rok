@@ -152,6 +152,9 @@ pub fn import_renv(
         })
         .chain(renv.repositories.iter().map(|(_, u)| u.clone()))
         .find_map(|u| renv::date_in_url(&u));
+    if dates.is_empty() {
+        bail!("P3M returned no snapshot dates.");
+    }
     let all: Vec<(usize, usize)> = intervals.values().copied().collect();
     let date_index = match &in_url {
         Some(d) => {
@@ -183,7 +186,7 @@ pub fn import_renv(
         if (s..e).contains(&date_index) {
             date.clone()
         } else {
-            dates[e - 1].clone()
+            dates[e.saturating_sub(1)].clone()
         }
     };
 
@@ -459,8 +462,9 @@ pub fn export_renv(
     ));
     if unmanaged > 0 {
         ui.info(&format!(
-            "{unmanaged} unmanaged package{} left out: renv cannot restore {} from a repository.",
+            "{unmanaged} unmanaged package{} {} left out: renv cannot restore {} from a repository.",
             plural(unmanaged),
+            if unmanaged == 1 { "was" } else { "were" },
             if unmanaged == 1 { "it" } else { "them" }
         ));
     }

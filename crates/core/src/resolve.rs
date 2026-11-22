@@ -75,7 +75,7 @@ impl fmt::Display for Origin {
                 repo,
                 commit,
                 ..
-            } => write!(f, "{owner}/{repo}@{}", &commit[..commit.len().min(7)]),
+            } => write!(f, "{owner}/{repo}@{}", crate::short_sha(commit)),
             Origin::Unmanaged => f.write_str("unmanaged"),
         }
     }

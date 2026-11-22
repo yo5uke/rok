@@ -33,3 +33,9 @@ pub mod status;
 pub mod syslibs;
 pub mod transfer;
 pub mod version;
+
+/// Up to 7 Unicode scalar values of a SHA or ref for display.
+pub fn short_sha(s: &str) -> &str {
+    let end = s.char_indices().nth(7).map_or(s.len(), |(i, _)| i);
+    &s[..end]
+}

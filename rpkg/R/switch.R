@@ -26,14 +26,29 @@ running_ide <- function() {
 # Calls a function the IDE defines (not part of this package), if it exists.
 ide_call <- function(name, ...) {
   if (!exists(name, mode = "function")) return(FALSE)
-  do.call(get(name, mode = "function"), list(...))
-  TRUE
+  tryCatch({
+    do.call(get(name, mode = "function"), list(...))
+    TRUE
+  }, error = function(e) FALSE)
+}
+
+norm_path <- function(p) {
+  out <- normalizePath(p, winslash = "/", mustWork = FALSE)
+  if (.Platform$OS.type == "windows") tolower(out) else out
 }
 
 switch_to_project <- function(root, r_version) {
   root <- normalizePath(root, mustWork = FALSE)
   ide <- running_ide()
-  same <- identical(root, normalizePath(getwd(), mustWork = FALSE))
+  same <- identical(norm_path(root), norm_path(getwd()))
+  # Integrated terminals inherit POSITRON/RSTUDIO env vars without defining the IDE APIs.
+  if (ide == "positron") {
+    needed <- if (same) ".rs.api.restartSession" else ".ps.ui.openWorkspace"
+    if (!exists(needed, mode = "function")) ide <- "none"
+  } else if (ide == "rstudio") {
+    needed <- if (same) ".rs.api.restartSession" else ".rs.api.openProject"
+    if (!exists(needed, mode = "function")) ide <- "none"
+  }
   action <- after_init_action(
     same = same,
     ide = ide,
@@ -76,8 +91,7 @@ switch_to_project <- function(root, r_version) {
 # that library. `result` is the command's result.
 stale_loaded <- function(result, loaded = loadedNamespaces(), libs = .libPaths()) {
   if (!is.list(result) || is.null(result$library)) return(character())
-  norm <- function(p) normalizePath(p, winslash = "/", mustWork = FALSE)
-  if (!norm(result$library) %in% norm(libs)) return(character())
+  if (!norm_path(result$library) %in% norm_path(libs)) return(character())
   sort(intersect(as.character(c(unlist(result$linked), unlist(result$unlinked))), loaded))
 }
 
