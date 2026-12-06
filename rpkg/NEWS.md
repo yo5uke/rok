@@ -1,4 +1,4 @@
-# rok (development version)
+# rok 0.2.2
 
 * When a command fails, its error is raised as R's error (`conditionMessage()` gives it)
   and shown once, instead of being shown and followed by "rok could not complete the

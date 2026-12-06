@@ -8,7 +8,7 @@ rok keeps each R project reproducible. A project declares the packages it uses i
 sources, and R version in `rok.lock`, and links them into the project's library from a shared
 cache. Anyone who opens the project gets the same packages, and the same R if they need it.
 
-> **Status:** pre-release (0.2.1). Linux and Windows are supported; macOS is experimental.
+> **Status:** 0.2.2. Linux and Windows are supported; macOS is experimental. Documentation: <https://yo5uke.com/rok/>.
 
 ## Why rok
 
@@ -27,14 +27,21 @@ cache. Anyone who opens the project gets the same packages, and the same R if th
 
 ## Installation
 
-From R, install the package and let it fetch the command-line program:
+From R, install the package from CRAN and let it fetch the command-line program:
+
+```r
+install.packages("rok")
+rok::setup()   # downloads the rok program for this machine, after asking
+```
+
+To install the 0.2.2 release directly from GitHub before it reaches CRAN:
 
 ```r
 install.packages(
-  "https://github.com/yo5uke/rok/releases/download/v0.2.1/rok_0.2.1.tar.gz",
+  "https://github.com/yo5uke/rok/releases/download/v0.2.2/rok_0.2.2.tar.gz",
   repos = NULL, type = "source"
 )
-rok::setup()   # downloads the rok program for this machine, after asking
+rok::setup()
 ```
 
 Or download the program for your machine from the
